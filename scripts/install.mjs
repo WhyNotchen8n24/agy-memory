@@ -1,0 +1,65 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { ROOT, memHome, init } from '../lib/paths.mjs';
+import { mkdir, readJSON } from '../lib/io.mjs';
+import { initializeMemory } from '../lib/store.mjs';
+import { findCodex } from '../lib/backend.mjs';
+
+const FILES = [
+  'plugin.json', 'hooks.json', 'LICENSE', 'README.md',
+  'rules/AGENTS.md', 'skills/memory/SKILL.md',
+  'schemas/extract.schema.json', 'schemas/consolidate.schema.json',
+  'hooks/session-start.mjs', 'hooks/stop.mjs',
+  'worker/worker.mjs', 'scripts/memctl.mjs', 'scripts/bench-hooks.mjs', 'scripts/install.mjs',
+  'lib/backend.mjs', 'lib/compose.mjs', 'lib/heuristics.mjs', 'lib/hook-util.mjs',
+  'lib/io.mjs', 'lib/paths.mjs', 'lib/redact.mjs', 'lib/sensitive-words.mjs',
+  'lib/store.mjs', 'lib/transcript.mjs'
+];
+
+function pluginDir(env = process.env) {
+  return path.resolve(env.AGY_MEMORY_PLUGIN_DIR || path.join(os.homedir(), '.gemini', 'config', 'plugins', 'agy-memory'));
+}
+
+function doctor(target, home) {
+  const major = Number(process.versions.node.split('.')[0]);
+  const nodeOk = major >= 20;
+  const filesOk = FILES.every(rel => fs.existsSync(path.join(target, rel)));
+  const manifest = readJSON(path.join(target, 'plugin.json'), null);
+  const manifestOk = manifest?.name === 'agy-memory';
+  const gitOk = spawnSync('git', ['--version'], { windowsHide: true, timeout: 5000 }).status === 0;
+  const cfg = init(home);
+  initializeMemory(home);
+  const codexBin = findCodex(cfg);
+
+  console.log(`[${nodeOk ? 'OK' : 'FAIL'}] Node.js: ${process.version} (要求 >= 20)`);
+  console.log(`[${filesOk && manifestOk ? 'OK' : 'FAIL'}] 插件安装目录: ${target}`);
+  console.log(`[OK] 记忆数据目录: ${home}`);
+  console.log(`[${gitOk ? 'OK' : 'WARN'}] Git: ${gitOk ? '可用（支持完整版本历史与回滚）' : '未检测到（自动使用 .bak 备份兜底）'}`);
+  console.log(`[${codexBin ? 'OK' : 'WARN'}] Codex CLI: ${codexBin || '未检测到（将自动使用纯本地规则模式 local）'}`);
+  console.log('提示: Antigravity 会自动发现并启用 ~/.gemini/config/plugins/agy-memory，新开对话窗口即可生效。');
+  console.log('管理入口: 在 Antigravity 对话中打开 [AGY Memory](customization://agy-memory) 可查看状态、开关或卸载。');
+  if (!nodeOk || !filesOk || !manifestOk) process.exitCode = 1;
+}
+
+const cmd = process.argv[2] || 'install';
+const target = pluginDir();
+const home = memHome();
+
+if (cmd === 'install') {
+  if (path.resolve(ROOT) !== target) {
+    for (const rel of FILES) {
+      const dest = path.join(target, rel);
+      mkdir(path.dirname(dest));
+      fs.copyFileSync(path.join(ROOT, rel), dest);
+    }
+  }
+  console.log('agy-memory 安装完成，环境自检结果：');
+  doctor(target, home);
+} else if (cmd === 'doctor') {
+  doctor(target, home);
+} else {
+  console.error('用法: node scripts/install.mjs [install|doctor]');
+  process.exitCode = 1;
+}

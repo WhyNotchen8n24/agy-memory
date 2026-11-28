@@ -1,0 +1,100 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { memHome, init, workspace, decodePath } from '../lib/paths.mjs';
+import { read, readJSON, atomicWrite, unlink, mkdir, acquireLock, releaseLock } from '../lib/io.mjs';
+import { initializeMemory, memoryFiles, version, history, rollback, importLines, commit, listRollouts, writeRollout, refreshRecent } from '../lib/store.mjs';
+import { safeText, forgotten } from '../lib/redact.mjs';
+import { runWorker } from '../worker/worker.mjs';
+import { readTranscript } from '../lib/transcript.mjs';
+
+const [command = 'status', ...args] = process.argv.slice(2);
+const home = memHome();
+let token;
+const lock = path.join(home, 'state', 'worker.lock');
+try {
+  const cfg = init(home);
+  initializeMemory(home);
+  if (['forget', 'rollback', 'import', 'wipe'].includes(command)) {
+    token = acquireLock(lock);
+    if (!token) throw new Error('worker 正在整理，请稍后重试');
+  }
+  const file = name => path.join(home, 'memory', name);
+  if (command === 'status') {
+    const state = readJSON(path.join(home, 'state', 'backend.json'));
+    const pending = new Set();
+    for (const line of read(path.join(home, 'state', 'queue.jsonl')).split('\n')) {
+      try { pending.add(JSON.parse(line).conversationId); } catch {}
+    }
+    for (const [id, conv] of Object.entries(readJSON(path.join(home, 'state', 'convs.json')))) {
+      if (conv.incognito || conv.retryCount >= cfg.maxRetryCount) continue;
+      const tfPath = decodePath(conv.transcriptPath);
+      try { if (conv.processedSize !== undefined && fs.statSync(tfPath).size === conv.processedSize) continue; } catch { continue; }
+      if (readTranscript(tfPath, conv.processedStepIdx, cfg.incognitoMarker).users.length) pending.add(id);
+    }
+    console.log(JSON.stringify({ home, VERSION: version(home), lastConsolidateTs: state.lastConsolidateTs || null,
+      backend: cfg.backend === 'codex' ? state.status || 'codex' : cfg.backend,
+      backoffUntil: state.backoffUntil || 0, todayCalls: state.day === new Date().toISOString().slice(0, 10) ? state.calls || 0 : 0,
+      pendingConversations: pending.size,
+      paused: fs.existsSync(path.join(home, 'state', 'paused')) }, null, 2));
+  } else if (command === 'show') {
+    const kind = args[0] || 'global';
+    if (kind === 'workspace') {
+      if (!args[1]) throw new Error('请提供工作区路径');
+      console.log(read(file(`workspaces/${workspace(args[1]).slug}.md`)));
+    } else if (['global', 'pinned', 'recent'].includes(kind)) console.log(read(file(`${kind}.md`)));
+    else throw new Error('未知记忆类型');
+  } else if (command === 'search') {
+    const query = args.join(' ').toLowerCase();
+    if (!query) throw new Error('请提供搜索词');
+    const files = [...memoryFiles(home).map(file), ...listRollouts(home).map(r => r.file)];
+    for (const source of files) read(source).split('\n').forEach((line, i) => {
+      if (line.toLowerCase().includes(query)) console.log(`${path.relative(home, source)}:${i + 1}: ${line}`);
+    });
+  } else if (command === 'forget') {
+    const query = safeText(args.join(' '));
+    if (query.length < 2) throw new Error('遗忘词至少两个字符，且不能包含敏感信息');
+    const old = read(file('forget.txt')).split('\n').filter(Boolean);
+    if (!old.some(word => word.toLowerCase() === query.toLowerCase())) old.push(query);
+    atomicWrite(file('forget.txt'), `${old.join('\n')}\n`);
+    for (const name of memoryFiles(home)) atomicWrite(file(name), read(file(name)).split('\n').filter(line => !line.startsWith('- ') || !forgotten(line, [query])).join('\n'));
+    for (const roll of listRollouts(home)) {
+      roll.items = roll.items.filter(item => !forgotten(item.text, [query]));
+      if (forgotten(roll.summary, [query])) roll.summary = '';
+      writeRollout(roll);
+    }
+    refreshRecent(home, cfg);
+    commit(home, 'forget');
+    console.log('已遗忘，后续合并将继续过滤此关键词。');
+  } else if (command === 'sync') {
+    if (!await runWorker({ home, force: true })) throw new Error('worker 正在运行或同步失败，请稍后重试');
+    console.log('同步完成');
+  } else if (command === 'pause') {
+    atomicWrite(path.join(home, 'state', 'paused'), ''); console.log('已暂停学习');
+  } else if (command === 'resume') {
+    unlink(path.join(home, 'state', 'paused')); console.log('已恢复学习');
+  } else if (command === 'history') console.log(history(home));
+  else if (command === 'rollback') { rollback(home, args[0]); console.log('已恢复为新版本'); }
+  else if (command === 'import') {
+    if (!args[0]) throw new Error('请提供 Markdown 文件路径');
+    importLines(home, fs.readFileSync(path.resolve(args[0]), 'utf8'), cfg); console.log('导入完成');
+  } else if (command === 'export') {
+    if (!args[0]) throw new Error('请提供目标目录');
+    const dest = path.resolve(args[0]);
+    for (const name of memoryFiles(home)) { mkdir(path.dirname(path.join(dest, name))); atomicWrite(path.join(dest, name), read(file(name))); }
+    console.log(dest);
+  } else if (command === 'wipe') {
+    if (args[0] !== '--yes') throw new Error('清空需传入 wipe --yes');
+    const dest = path.join(home, 'trash', `${Date.now()}`);
+    mkdir(dest);
+    // Pause first so hooks will not start another worker during the move.
+    atomicWrite(path.join(home, 'state', 'paused'), '');
+    for (const name of ['memory', 'rollouts', 'state']) fs.renameSync(path.join(home, name), path.join(dest, name));
+    releaseLock(path.join(dest, 'state', 'worker.lock'), token); token = null;
+    console.log(`数据已移至 ${dest}，请手动删除该目录。`);
+  } else throw new Error('未知命令');
+} catch (error) {
+  const known = { invalid_revision: '版本号或提交哈希格式无效', revision_missing: '未找到对应的历史版本', backup_missing: '未找到可用的本地备份' };
+  const msg = known[error?.message] || error?.message || '';
+  console.error(/[\u4e00-\u9fff]/u.test(msg) ? msg : '操作失败，请检查参数和文件权限');
+  process.exitCode = 1;
+} finally { if (token) releaseLock(lock, token); }

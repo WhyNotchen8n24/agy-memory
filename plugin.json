@@ -1,0 +1,13 @@
+{
+  "name": "agy-memory",
+  "displayName": "AGY Memory",
+  "version": "0.1.0",
+  "description": "轻量全自动跨窗口记忆：后台从对话中学习你的沟通与工作习惯，新开窗口自动带上习惯与近期动态。纯本机存储，零常驻进程，支持脱敏、无痕与一键回滚。",
+  "author": {
+    "name": "WhyNotchen8n24",
+    "url": "https://github.com/WhyNotchen8n24"
+  },
+  "homepage": "https://github.com/WhyNotchen8n24/agy-memory",
+  "repository": "https://github.com/WhyNotchen8n24/agy-memory",
+  "suggestedPrompts": ["你记得我哪些习惯？", "忘掉关于某个工具的记忆", "同步并查看记忆状态"]
+}

@@ -1,0 +1,11 @@
+{
+  "extract": {
+    "skip": false,
+    "summary": "完成记忆模块的实现与验证",
+    "items": [{"text":"偏好简洁中文并先给结论","category":"communication","scope":"global","confidence":0.8}]
+  },
+  "consolidate": {
+    "global": "# 全局记忆\n## 沟通习惯\n- 偏好简洁中文并先给结论\n## 工作习惯\n## 工具与环境\n## 禁忌与纠正\n## 待验证\n",
+    "workspaces": []
+  }
+}

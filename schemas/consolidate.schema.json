@@ -1,0 +1,17 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["global", "workspaces"],
+  "properties": {
+    "global": {"type": "string"},
+    "workspaces": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["slug", "content"],
+        "properties": {"slug": {"type": "string"}, "content": {"type": "string"}}
+      }
+    }
+  }
+}
