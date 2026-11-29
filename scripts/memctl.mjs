@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { memHome, init, workspace, decodePath } from '../lib/paths.mjs';
 import { read, readJSON, atomicWrite, unlink, mkdir, acquireLock, releaseLock } from '../lib/io.mjs';
-import { initializeMemory, memoryFiles, version, history, rollback, importLines, commit, listRollouts, writeRollout, refreshRecent } from '../lib/store.mjs';
+import { initializeMemory, memoryFiles, version, history, rollback, importLines, commit, listRollouts, writeRollout } from '../lib/store.mjs';
+import { sections, workspaceBlocks, renderSummary } from '../lib/summary.mjs';
 import { safeText, forgotten } from '../lib/redact.mjs';
 import { runWorker } from '../worker/worker.mjs';
 import { readTranscript } from '../lib/transcript.mjs';
@@ -13,7 +14,7 @@ let token;
 const lock = path.join(home, 'state', 'worker.lock');
 try {
   const cfg = init(home);
-  initializeMemory(home);
+  initializeMemory(home, cfg);
   if (['forget', 'rollback', 'import', 'wipe'].includes(command)) {
     token = acquireLock(lock);
     if (!token) throw new Error('worker 正在整理，请稍后重试');
@@ -37,11 +38,18 @@ try {
       pendingConversations: pending.size,
       paused: fs.existsSync(path.join(home, 'state', 'paused')) }, null, 2));
   } else if (command === 'show') {
-    const kind = args[0] || 'global';
+    const kind = args[0] || 'summary';
+    const summary = read(file('memory_summary.md')), parts = sections(summary);
     if (kind === 'workspace') {
       if (!args[1]) throw new Error('请提供工作区路径');
-      console.log(read(file(`workspaces/${workspace(args[1]).slug}.md`)));
-    } else if (['global', 'pinned', 'recent'].includes(kind)) console.log(read(file(`${kind}.md`)));
+      const slug = workspace(args[1]).slug;
+      console.log(['近期任务与项目路由', '较早历史索引'].flatMap(h => {
+        const lines = workspaceBlocks(parts[h]).get(slug);
+        return lines?.some(l => l.startsWith('- ')) ? [`## ${h}`, `### ${slug}`, ...lines] : [];
+      }).join('\n'));
+    } else if (['summary', 'global'].includes(kind)) console.log(summary);
+    else if (kind === 'pinned') console.log(read(file('pinned.md')));
+    else if (kind === 'recent') console.log(['## 近期任务与项目路由', ...(parts['近期任务与项目路由'] || [])].join('\n'));
     else throw new Error('未知记忆类型');
   } else if (command === 'search') {
     const query = args.join(' ').toLowerCase();
@@ -60,9 +68,10 @@ try {
     for (const roll of listRollouts(home)) {
       roll.items = roll.items.filter(item => !forgotten(item.text, [query]));
       if (forgotten(roll.summary, [query])) roll.summary = '';
+      if (forgotten(roll.topic || '', [query])) roll.topic = 'session';
       writeRollout(roll);
     }
-    refreshRecent(home, cfg);
+    atomicWrite(file('memory_summary.md'), renderSummary(sections(read(file('memory_summary.md')))));
     commit(home, 'forget');
     console.log('已遗忘，后续合并将继续过滤此关键词。');
   } else if (command === 'sync') {
@@ -81,6 +90,8 @@ try {
     if (!args[0]) throw new Error('请提供目标目录');
     const dest = path.resolve(args[0]);
     for (const name of memoryFiles(home)) { mkdir(path.dirname(path.join(dest, name))); atomicWrite(path.join(dest, name), read(file(name))); }
+    atomicWrite(path.join(dest, 'forget.txt'), read(file('forget.txt')));
+    for (const roll of listRollouts(home)) atomicWrite(path.join(dest, 'rollouts', path.basename(roll.file)), read(roll.file));
     console.log(dest);
   } else if (command === 'wipe') {
     if (args[0] !== '--yes') throw new Error('清空需传入 wipe --yes');

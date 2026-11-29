@@ -9,9 +9,10 @@ import { read, readJSON, writeJSON, unlink, acquireLock, releaseLock, log } from
 import { readTranscript, outboundTranscript } from '../lib/transcript.mjs';
 import { preference } from '../lib/heuristics.mjs';
 import { backend } from '../lib/backend.mjs';
-import { safeText } from '../lib/redact.mjs';
-import { initializeMemory, emptyGlobal, emptyProject, forgetWords, pin, commit, cleanMarkdown,
-  listRollouts, writeRollout, refreshRecent, validateConsolidation, writeMemory } from '../lib/store.mjs';
+import { safeText, isSensitive, forgotten, minimize } from '../lib/redact.mjs';
+import { initializeMemory, emptySummary, forgetWords, pin, commit, cleanMarkdown,
+  listRollouts, writeRollout, validateConsolidation, writeMemory } from '../lib/store.mjs';
+import { insertRecentRoute, referencedRollouts, limitSummary } from '../lib/summary.mjs';
 
 function drainQueue(home, convs, cfg) {
   const state = path.join(home, 'state');
@@ -53,7 +54,7 @@ export async function runWorker({ home = memHome(), force = false } = {}) {
   const started = Date.now(), deadline = started + 12 * 60_000;
   try {
     try { os.setPriority(0, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch {}
-    initializeMemory(home);
+    initializeMemory(home, cfg);
     let convs = readJSON(path.join(state, 'convs.json'));
     for (;;) {
       drainQueue(home, convs, cfg);
@@ -99,15 +100,17 @@ export async function runWorker({ home = memHome(), force = false } = {}) {
               return text && !isVerbatim(text, transcript) ? [{ ...item, text }] : [];
             });
             if (summary || items.length) {
+              const topic = String(result.value.topic || '');
+              const topicSlug = !isSensitive(topic) && !forgotten(topic, words) && minimize(topic) === topic
+                ? topic.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 32) || 'session' : 'session';
               const date = new Date().toISOString().replace(/[-:]/g, '');
-              const name = `${date.slice(0, 8)}-${date.slice(9, 13)}-${id.slice(0, 8)}.md`;
+              const name = `${date.slice(0, 8)}-${date.slice(9, 13)}-${id.slice(0, 8)}-${topicSlug}.md`;
               let file = path.join(home, 'rollouts', name);
               if (fs.existsSync(file)) file = file.replace(/\.md$/, `-${transcript.lastStepIdx}.md`);
-              writeRollout({ file, conversationId: id, slug: conv.slug, createdAt: Date.now(),
+              writeRollout({ file, conversationId: id, slug: conv.slug, topic: topicSlug, createdAt: Date.now(),
                 stepRange: [conv.processedStepIdx + 1, transcript.lastStepIdx], backend: result.backend,
                 consolidated: false, retryCount: 0, failed: false,
                 summary: summary && !isVerbatim(summary, transcript) ? summary : '', items });
-              refreshRecent(home, cfg);
             }
           }
           conv.processedStepIdx = transcript.lastStepIdx;
@@ -126,7 +129,13 @@ export async function runWorker({ home = memHome(), force = false } = {}) {
       const rolls = listRollouts(home).filter(r => !r.consolidated && !r.failed);
       const summaryOnly = rolls.filter(r => !r.items.length);
       if (summaryOnly.length) {
-        refreshRecent(home, cfg);
+        let summary = read(path.join(home, 'memory', 'memory_summary.md'), emptySummary);
+        for (const roll of summaryOnly) {
+          const text = safeText(roll.summary, words, 120);
+          if (text) summary = insertRecentRoute(summary, { slug: roll.slug || 'global', date: new Date(roll.createdAt).toISOString().slice(0, 10),
+            status: '已完成', summary: text, rolloutRelPath: `rollouts/${path.basename(roll.file)}` }, cfg.summaryMaxChars, cfg.recentMaxItems);
+        }
+        writeMemory(home, 'memory_summary.md', summary);
         commit(home, `summary: ${summaryOnly.length} rollouts`);
         for (const roll of summaryOnly) { roll.consolidated = true; writeRollout(roll); }
       }
@@ -137,19 +146,18 @@ export async function runWorker({ home = memHome(), force = false } = {}) {
       if (pending.length && Date.now() < deadline) {
         if (force || pending.length >= 3 || Date.now() >= mergeDue) {
           try {
-            const slugs = [...new Set(pending.map(r => r.slug).filter(Boolean))];
             const input = {
-              global: cleanMarkdown(read(path.join(home, 'memory', 'global.md'), emptyGlobal), words),
+              today: new Date().toISOString().slice(0, 10),
+              currentSummary: cleanMarkdown(read(path.join(home, 'memory', 'memory_summary.md'), emptySummary), words),
               pinned: cleanMarkdown(read(path.join(home, 'memory', 'pinned.md')), words), forget: words,
-              workspaces: slugs.map(slug => ({ slug, content: cleanMarkdown(read(path.join(home, 'memory', 'workspaces', `${slug}.md`), emptyProject(slug)), words) })),
-              items: pending.flatMap(r => r.items.map(item => ({ ...item, slug: r.slug })))
+              rollouts: pending.map(r => ({ file: `rollouts/${path.basename(r.file)}`, date: new Date(r.createdAt).toISOString().slice(0, 10),
+                slug: r.slug || 'global', topic: r.topic || 'session', summary: safeText(r.summary, words, 120),
+                items: r.items.filter(item => safeText(item.text, words) === item.text) }))
             };
             const result = await backend('consolidate', input, home, { ...cfg, codexTimeoutSec: Math.min(cfg.codexTimeoutSec, Math.max(1, (deadline - Date.now()) / 1000)) });
             if (fs.existsSync(path.join(state, 'paused'))) return true;
-            if (!validateConsolidation(result.value, input, cfg, words)) throw new Error('merge_invalid');
-            writeMemory(home, 'global.md', result.value.global);
-            for (const ws of result.value.workspaces) writeMemory(home, `workspaces/${ws.slug}.md`, ws.content);
-            refreshRecent(home, cfg);
+            if (!validateConsolidation(result.value, input, home, cfg, words)) throw new Error('merge_invalid');
+            writeMemory(home, 'memory_summary.md', limitSummary(result.value.summaryMarkdown, cfg.summaryMaxChars));
             commit(home, `consolidate: ${pending.length} rollouts`);
             for (const roll of pending) { roll.consolidated = true; writeRollout(roll); }
             writeJSON(infoFile, { ...readJSON(infoFile), lastConsolidateTs: Date.now() });
@@ -172,8 +180,9 @@ export async function runWorker({ home = memHome(), force = false } = {}) {
         }
         if (pruned) writeJSON(path.join(state, 'convs.json'), convs);
         unlink(path.join(state, 'pending'));
+        const referenced = referencedRollouts(read(path.join(home, 'memory', 'memory_summary.md')));
         for (const roll of listRollouts(home)) {
-          if (Date.now() - roll.createdAt > 30 * 86400_000) unlink(roll.file);
+          if (!referenced.has(path.basename(roll.file)) && Date.now() - roll.createdAt > cfg.rolloutRetentionDays * 86400_000) unlink(roll.file);
         }
         return true;
       }

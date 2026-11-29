@@ -1,11 +1,19 @@
 {
   "extract": {
     "skip": false,
+    "topic": "memory-module",
     "summary": "完成记忆模块的实现与验证",
-    "items": [{"text":"偏好简洁中文并先给结论","category":"communication","scope":"global","confidence":0.8}]
+    "items": [
+      {
+        "text": "偏好简洁中文并先给结论",
+        "category": "preference",
+        "scope": "global",
+        "status": "habit",
+        "confidence": 0.8
+      }
+    ]
   },
   "consolidate": {
-    "global": "# 全局记忆\n## 沟通习惯\n- 偏好简洁中文并先给结论\n## 工作习惯\n## 工具与环境\n## 禁忌与纠正\n## 待验证\n",
-    "workspaces": []
+    "summaryMarkdown": "# 记忆总览\n## 用户画像与偏好\n- 偏好简洁中文并先给结论\n## 通用经验与禁忌\n## 近期任务与项目路由\n## 较早历史索引\n## 待验证\n"
   }
 }

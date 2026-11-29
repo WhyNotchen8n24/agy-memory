@@ -8,16 +8,16 @@
 
 1. **全自动记习惯（像 Codex 一样）**
    平时照常聊天干活就行，不用手动敲记录命令。每段对话停下来满 **3 分钟**（或者连续聊满 **6 轮**），后台会自动调用你本机的 Codex 把长期有用的沟通习惯、工作偏好、踩过的坑提炼出来。
-2. **跨窗口、跨项目共享记忆**
-   - **个人习惯全局通用**：不管换到哪个文件夹新开窗口，AI 都认识你的个人习惯（`global.md` + `pinned.md`）。
-   - **项目经验单独隔离**：每个工作区的项目概况、常用命令和已知坑单独存一份（`workspaces/`），不同项目互不串味。
-   - **近期跨窗口动态**：自动滚动保留最近 5 次其他窗口干了什么事的一句话摘要（`recent.md`），切窗口也能接上近况。
+2. **单一导航 + 按需归档**
+   - `memory/memory_summary.md` 是唯一总表，固定五节区分通用偏好、经验禁忌、近期任务路由、较早索引与待验证；明确口令写入 `pinned.md`。
+   - 同一工作区的不同任务独立列出，分别指向带可读主题名的 `rollouts/*.md`；新窗口优先看到当前工作区，也能了解其他窗口近况。
+   - 近期路由保留最近 5 个记录日期，更早任务转入历史索引。需要细节时才读取对应归档，涉及当前实现或进度时先核实实际文件。
 3. **明确要求秒级生效**
    只要你在对话里说了 `记住：...`（例如 `记住：以后回答先给结论`），不等 3 分钟，本轮结束 **1～2 秒内**立刻写进记忆，马上开新窗口就能用。
 4. **轻量无感，越用也不会越慢**
    纯 Node.js 内置模块实现（零第三方 npm 依赖），**0 常驻后台进程**（整理完立刻退出）。新开窗口加载记忆只需约 **0.07 秒**，对话中途不插话、不打断缓存；所有记忆文件都有字数和条数硬封顶，用一年和第一天一样快。
 5. **本地存储 + 三道隐私过滤**
-   记忆全部以纯 Markdown 存在你本机 `~/.gemini/agy-memory-data/`，不留聊天原话；保存和总结前自动抹掉密钥、密码、手机号、身份证、邮箱及电脑用户名路径，遇到健康、住址、薪资、他人联系方式等敏感话题直接整条丢弃。
+   记忆全部以纯 Markdown 存在你本机 `~/.gemini/agy-memory-data/`，不留聊天原话；支持 `<private>...</private>` 和 `[nomem]...[/nomem]` 局部隐私标签；保存和总结前自动抹掉密钥、密码、手机号、身份证、邮箱及电脑用户名路径，遇到健康、住址、薪资、他人联系方式等敏感话题直接整条丢弃。
 
 ---
 
@@ -77,7 +77,7 @@ node scripts/install.mjs install
 | 临时不让它学习 / 恢复学习 | `暂停记忆学习` / `恢复记忆学习` |
 | 某段私密对话不想被记录 | 在该对话的任意一条消息里带上 `#nomem` |
 
-你也可以随时用记事本直接打开 `~/.gemini/agy-memory-data/memory/` 文件夹下的 `global.md`、`pinned.md`、`recent.md` 查看或手动删改。
+你也可以随时用记事本直接打开 `~/.gemini/agy-memory-data/memory/` 文件夹下的 `memory_summary.md`、`pinned.md` 查看或手动删改。
 
 ---
 
@@ -109,5 +109,13 @@ node ~/.gemini/config/plugins/agy-memory/scripts/memctl.mjs wipe --yes
 node --test
 node scripts/bench-hooks.mjs
 ```
+
+升级至 v0.2 时，旧 `global.md`、`recent.md`、`workspaces/*.md` 会自动迁入总表和项目归档，原件改名保存在 `memory/legacy-v0.1/`，迁移可重复执行。归档默认保留 180 天，总表仍引用的文件持续保留。
+
+局部隐私示例：`记住：以后回复先给结论 <private>这段机密不会进入记忆</private>`。标签大小写不敏感，可跨行；未闭合时屏蔽至文本末尾。整会话无痕仍使用 `#nomem`。
+
+管理 CLI 的 `show` 默认显示总表，`show global` 是兼容别名，`show recent` 只显示近期路由，`show workspace <path>` 显示该工作区的近期与较早索引；`export` 同时导出总表、偏好、遗忘词和归档。
+
+主要默认配置：`injectBudgetChars: 6500`、`summaryMaxChars: 8000`、`rolloutRetentionDays: 180`；`recentMaxItems: 5` 表示近期保留的记录日期数。旧 `globalMaxChars` / `workspaceMaxChars` 配置可继续存在，v0.2 使用 `summaryMaxChars`。
 
 MIT License

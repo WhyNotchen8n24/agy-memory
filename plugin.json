@@ -1,7 +1,7 @@
 {
   "name": "agy-memory",
   "displayName": "AGY Memory",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "轻量全自动跨窗口记忆：后台从对话中学习你的沟通与工作习惯，新开窗口自动带上习惯与近期动态。纯本机存储，零常驻进程，支持脱敏、无痕与一键回滚。",
   "author": {
     "name": "WhyNotchen8n24",

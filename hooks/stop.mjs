@@ -3,6 +3,7 @@ import path from 'node:path';
 import { hook, startWorker } from '../lib/hook-util.mjs';
 import { memHome, init, workspace, encodePath, excluded, conversationId } from '../lib/paths.mjs';
 import { isExplicit } from '../lib/heuristics.mjs';
+import { stripPrivate } from '../lib/redact.mjs';
 
 await hook({ decision: 'allow' }, payload => {
   const home = memHome(), cfg = init(home);
@@ -15,7 +16,7 @@ await hook({ decision: 'allow' }, payload => {
     conversationId: conversationId(payload.conversationId), transcriptPath: encodePath(payload.transcriptPath),
     workspace: encodePath(ws.path), ts: Date.now(),
     terminationReason: payload.terminationReason === 'USER_CANCELED' ? 'USER_CANCELED' : 'NORMAL',
-    explicit: !incognito && payload.terminationReason !== 'USER_CANCELED' && isExplicit(input), incognito
+    explicit: !incognito && payload.terminationReason !== 'USER_CANCELED' && isExplicit(stripPrivate(input)), incognito
   };
   fs.appendFileSync(path.join(home, 'state', 'queue.jsonl'), `${JSON.stringify(event)}\n`, { mode: 0o600 });
   fs.writeFileSync(path.join(home, 'state', 'pending'), '', { mode: 0o600 });

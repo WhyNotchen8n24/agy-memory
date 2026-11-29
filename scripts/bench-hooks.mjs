@@ -5,13 +5,18 @@ import { performance } from 'node:perf_hooks';
 import { ROOT, init } from '../lib/paths.mjs';
 import { writeJSON, atomicWrite } from '../lib/io.mjs';
 import { initializeMemory } from '../lib/store.mjs';
+import { emptySummary, insertRecentRoute } from '../lib/summary.mjs';
 
 fs.mkdirSync(path.join(ROOT, '.runtime'), { recursive: true, mode: 0o700 });
 const home = fs.mkdtempSync(path.join(ROOT, '.runtime', 'bench-'));
 const cfg = init(home);
 writeJSON(path.join(home, 'config.json'), { ...cfg, backend: 'local' });
-initializeMemory(home);
+initializeMemory(home, cfg);
 atomicWrite(path.join(home, 'memory', 'pinned.md'), '# 明确偏好\n## 全局\n- 用户偏好：回复先给结论\n');
+let summary = emptySummary;
+for (let i = 0; i < 15; i++) summary = insertRecentRoute(summary, { slug: i % 2 ? 'other-workspace' : 'global',
+  date: `2026-11-${20 + i % 5}`, summary: `完成模块${i}验证；${'开发细节按需查阅。'.repeat(20)}` });
+atomicWrite(path.join(home, 'memory', 'memory_summary.md'), summary);
 // A live lock tests Stop's normal hot path without launching 22 waiting workers.
 writeJSON(path.join(home, 'state', 'worker.lock'), { pid: process.pid, startedAt: Date.now(), token: 'benchmark' });
 const payload = JSON.stringify({ conversationId: '12345678-abcd-1234-abcd-123456789012',
@@ -33,6 +38,7 @@ for (const [name, limit] of [['session-start', 180], ['stop', 130]]) {
   times.sort((a, b) => a - b);
   const p50 = times[Math.ceil(times.length * .5) - 1], p95 = times[Math.ceil(times.length * .95) - 1];
   console.log(`${name}: p50=${p50.toFixed(2)} ms p95=${p95.toFixed(2)} ms limit=${limit} ms ${p95 <= limit ? 'PASS' : 'FAIL'}`);
+  writeJSON(path.join(home, `${name}-timings.json`), { times, p50, p95, limit });
   if (p95 > limit) process.exitCode = 1;
 }
 console.log('Benchmark data retained under .runtime/ for manual cleanup.');

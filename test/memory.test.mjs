@@ -10,9 +10,10 @@ import { read, readJSON, atomicWrite, writeJSON, mkdir, unlink, acquireLock, rel
 import { redact, minimize, isSensitive, safeText } from '../lib/redact.mjs';
 import { readTranscript, outboundTranscript, unpackArgs } from '../lib/transcript.mjs';
 import { compose, PREFIX } from '../lib/compose.mjs';
-import { isExplicit, preference, localExtract, appendUnverified } from '../lib/heuristics.mjs';
+import { isExplicit, preference, localExtract, localConsolidate, appendUnverified } from '../lib/heuristics.mjs';
 import { backend, codexArgs, codexExec, matchesSchema } from '../lib/backend.mjs';
-import { initializeMemory, emptyGlobal, emptyProject, version, listRollouts, writeRollout, commit, writeMemory, gitAvailable } from '../lib/store.mjs';
+import { initializeMemory, emptySummary, validateConsolidation, version, listRollouts, writeRollout, commit, writeMemory, gitAvailable } from '../lib/store.mjs';
+import { sections, insertRecentRoute } from '../lib/summary.mjs';
 import { runWorker } from '../worker/worker.mjs';
 
 mkdir(path.join(ROOT, '.runtime'));
@@ -22,7 +23,7 @@ function setup(extra = {}) {
   const home = fs.mkdtempSync(path.join(runDir, 'home-'));
   const cfg = { ...init(home), backend: 'local', idleMinutes: 0, consolidateMinIntervalMin: 0, ...extra };
   writeJSON(path.join(home, 'config.json'), cfg);
-  initializeMemory(home);
+  initializeMemory(home, cfg);
   return { home, cfg };
 }
 function transcript(rows) {
@@ -69,7 +70,7 @@ async function withMock(file, action) {
 function seedRollout(home, extra = {}) {
   writeRollout({ file: path.join(home, 'rollouts', '20261128-0000-abcd1234.md'), conversationId: id, slug: '',
     createdAt: Date.now(), stepRange: [0, 1], backend: 'mock', consolidated: false, retryCount: 0, failed: false,
-    summary: '完成基础模块核验', items: [{ text: '开发时先看规格', category: 'workflow', scope: 'global', confidence: .8 }], ...extra });
+    topic: 'session', summary: '完成基础模块核验', items: [{ text: '开发时先看规格', category: 'tip', scope: 'global', status: 'habit', confidence: .8 }], ...extra });
 }
 function walk(dir) {
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap(entry => entry.isDirectory() ? walk(path.join(dir, entry.name)) : [path.join(dir, entry.name)]);
@@ -132,10 +133,10 @@ test('nomem scans whole conversation even outside processed range and system wra
   assert(value.incognito); assert.equal(value.entries.length, 0); assert.equal(value.latestUser, '');
 });
 test('compose priority, line boundaries, scoped pinning and empty memories', () => {
-  assert.equal(compose({ global: emptyGlobal }), null);
+  assert.equal(compose({ summary: emptySummary }), null);
   const args = { pinned: '# 偏好\n## 全局\n- 最高优先级\n## 工作区：other\n- 不相关项目',
-    global: emptyGlobal.replace('## 禁忌与纠正', '## 禁忌与纠正\n- 纠正优先').replace('## 待验证', '## 待验证\n- 最低优先级'),
-    project: '# 项目\n- 当前项目内容', recent: '# 动态\n- 跨窗口摘要', slug: 'here' };
+    summary: emptySummary.replace('## 通用经验与禁忌', '## 通用经验与禁忌\n- 纠正优先').replace('## 待验证', '## 待验证\n- 最低优先级')
+      .replace('## 近期任务与项目路由', '## 近期任务与项目路由\n### here\n#### 2026-11-29\n- [已完成] 当前项目内容\n### other\n#### 2026-11-29\n- [已完成] 跨窗口摘要'), slug: 'here' };
   const full = compose(args);
   assert(full.startsWith(PREFIX)); assert(!full.includes('不相关项目'));
   assert(full.indexOf('最高优先级') < full.indexOf('纠正优先'));
@@ -153,7 +154,7 @@ test('strict explicit triggers and local extraction are bounded and private', ()
   assert.equal(preference('记住：以后回复先给结论'), '用户偏好：回复先给结论');
   const value = localExtract({ users: ['请检查代码'], entries: [{ type: 'USER_INPUT', content: '请检查代码', tools: [] }, { type: 'PLANNER_RESPONSE', content: '', tools: ['run_command', 'edit_file'] }], stats: ['git', '.mjs'] });
   assert.equal(value.items.length, 3); assert(value.items.every(i => i.confidence === .4));
-  const global = appendUnverified(emptyGlobal, Array.from({ length: 30 }, (_, i) => `测试条目${i}`));
+  const global = appendUnverified(emptySummary, Array.from({ length: 30 }, (_, i) => `测试条目${i}`));
   assert.equal(global.split('\n').filter(line => line.startsWith('- ')).length, 20);
   assert(!global.includes('- 测试条目0\n')); assert(global.includes('- 测试条目29'));
 });
@@ -227,19 +228,19 @@ test('explicit A Stop -> detached worker exits -> B SessionStart injects pinned 
   const b = await hook('session-start', home, { workspacePaths: [ROOT] });
   assert(JSON.parse(b.stdout).injectSteps[0].systemMessage.systemMessage.includes('用户偏好：回复先给结论'));
 });
-test('mock pipeline produces global, project, recent, VERSION, git commit and C injection', async () => {
+test('mock pipeline produces summary, task routes, VERSION, git history and C injection', async () => {
   const { home, cfg } = setup({ backend: 'mock' }); hold(home);
   const ws = workspace(ROOT);
   const file = transcript([{ type: 'USER_INPUT', content: '请实现这个项目的队列并核验行为' }, { type: 'PLANNER_RESPONSE', content: '已实现队列模块' }]);
-  const mock = fixture(home, { extract: { skip: false, summary: '完成跨窗口队列实现', items: [
-    { text: '习惯先检查规格再修改', category: 'workflow', scope: 'global', confidence: .9 },
-    { text: '队列采用原子重命名消费', category: 'project', scope: 'workspace', confidence: .9 }] },
-    consolidate: { global: emptyGlobal.replace('## 工作习惯', '## 工作习惯\n- 习惯先检查规格再修改'),
-      workspaces: [{ slug: ws.slug, content: emptyProject(ws.slug).replace('## 项目概况', '## 项目概况\n- 队列采用原子重命名消费') }] } });
+  const mock = fixture(home, { extract: { skip: false, topic: 'session', summary: '完成跨窗口队列实现', items: [
+    { text: '习惯先检查规格再修改', category: 'tip', scope: 'global', status: 'habit', confidence: .9 },
+    { text: '队列采用原子重命名消费', category: 'task', scope: 'task', status: 'completed', confidence: .9 }] },
+    consolidate: { summaryMarkdown: emptySummary.replace('## 用户画像与偏好', '## 用户画像与偏好\n- 习惯先检查规格再修改')
+      .replace('## 近期任务与项目路由', `## 近期任务与项目路由\n### ${ws.slug}\n#### 2026-11-29\n- [已完成] 完成跨窗口队列实现；队列采用原子重命名消费`) } });
   await queue(home, file); unlink(path.join(home, 'state', 'worker.lock'));
   await withMock(mock, () => runWorker({ home, force: true }));
   assert.equal(listRollouts(home).length, 1); assert(listRollouts(home)[0].consolidated);
-  assert(version(home) > 0); assert(read(path.join(home, 'memory', 'recent.md')).includes('完成跨窗口队列实现'));
+  assert(version(home) > 0); assert(read(path.join(home, 'memory', 'memory_summary.md')).includes('完成跨窗口队列实现'));
   assert(gitAvailable(home), 'acceptance environment requires git');
   const history = await cli(home, 'history'); assert.match(history.stdout, /consolidate: 1 rollouts/);
   const b = JSON.parse((await hook('session-start', home, { workspacePaths: [ROOT] })).stdout).injectSteps[0].systemMessage.systemMessage;
@@ -270,7 +271,7 @@ test('summary-only rollouts commit locally without calling consolidation backend
   const mock = fixture(home, {});
   await withMock(mock, () => runWorker({ home, force: true }));
   assert(listRollouts(home)[0].consolidated); assert.equal(version(home), 1);
-  assert(read(path.join(home, 'memory', 'recent.md')).includes('完成近期工作梳理'));
+  assert(read(path.join(home, 'memory', 'memory_summary.md')).includes('完成近期工作梳理'));
 });
 test('worker waits only until idle due, processes without another hook, then exits', async () => {
   const { home } = setup({ idleMinutes: .008 }); hold(home);
@@ -302,17 +303,19 @@ test('sync forces pending work; SessionStart recovers a queued task', async () =
   await hook('session-start', other.home, { workspacePaths: [ROOT] });
   await waitIdle(other.home); assert.equal(listRollouts(other.home).length, 1);
 });
-test('recent summaries roll to configured count; expired rollout is removed individually', async () => {
+test('recent dates roll to history; expired unreferenced rollout is removed individually', async () => {
   const { home } = setup({ recentMaxItems: 2 });
   for (let i = 0; i < 4; i++) seedRollout(home, {
-    file: path.join(home, 'rollouts', `summary-${i}.md`), createdAt: Date.now() - (i === 0 ? 31 * 86400_000 : (4 - i) * 1000),
-    summary: `完成第${i}项模块核验`, items: []
+    file: path.join(home, 'rollouts', `summary-${i}.md`), createdAt: Date.now() - (i === 0 ? 181 : 4 - i) * 86400_000,
+    summary: `完成第${i}项模块核验`, items: [], consolidated: i === 0
   });
   await runWorker({ home, force: true });
-  const recent = read(path.join(home, 'memory', 'recent.md'));
+  const summary = read(path.join(home, 'memory', 'memory_summary.md'));
+  const recent = sections(summary)['近期任务与项目路由'].join('\n');
   assert.equal(recent.split('\n').filter(line => line.startsWith('- ')).length, 2);
   assert(!recent.includes('第0项')); assert(!recent.includes('第1项'));
   assert(recent.includes('第2项') && recent.includes('第3项'));
+  assert(sections(summary)['较早历史索引'].join('\n').includes('第1项'));
   assert(!fs.existsSync(path.join(home, 'rollouts', 'summary-0.md')));
   assert.equal(listRollouts(home).length, 3);
 });
@@ -321,7 +324,7 @@ test('sensitive summaries and verbatim model echoes never become rollout files',
   const raw = '请完成这个独特的开发请求并核验行为';
   const file = transcript([{ type: 'USER_INPUT', content: raw }]);
   await queue(home, file); unlink(path.join(home, 'state', 'worker.lock'));
-  const mock = fixture(home, { extract: { skip: false, summary: '我有糖尿病', items: [{ text: raw, scope: 'global', category: 'workflow', confidence: .8 }] } });
+  const mock = fixture(home, { extract: { skip: false, topic: 'session', summary: '我有糖尿病', items: [{ text: raw, scope: 'global', status: 'habit', category: 'tip', confidence: .8 }] } });
   await withMock(mock, () => runWorker({ home, force: true }));
   assert.equal(listRollouts(home).length, 0); assert.equal(version(home), 0);
 });
@@ -329,14 +332,14 @@ for (const bad of ['missing_heading', 'redacted', 'forgotten', 'foreign_workspac
   test(`consolidation rejects ${bad}, retries three times and marks failed`, async () => {
     const { home } = setup({ backend: 'mock' });
     seedRollout(home);
-    let global = emptyGlobal, workspaces = [];
-    if (bad === 'missing_heading') global = '# 全局记忆\n';
-    if (bad === 'redacted') global += '- [REDACTED:KEY]\n';
-    if (bad === 'forgotten') { atomicWrite(path.join(home, 'memory', 'forget.txt'), '禁止词\n'); global += '- 包含禁止词\n'; }
-    if (bad === 'foreign_workspace') workspaces = [{ slug: 'outside-12345678', content: emptyProject('outside-12345678') }];
-    if (bad === 'oversize') global += `- ${'很'.repeat(5000)}\n`;
-    if (bad === 'sensitive') global += '- 我有糖尿病\n';
-    const mock = fixture(home, { consolidate: { global, workspaces } });
+    let summaryMarkdown = emptySummary;
+    if (bad === 'missing_heading') summaryMarkdown = '# 记忆总览\n';
+    if (bad === 'redacted') summaryMarkdown += '- [REDACTED:KEY]\n';
+    if (bad === 'forgotten') { atomicWrite(path.join(home, 'memory', 'forget.txt'), '禁止词\n'); summaryMarkdown += '- 包含禁止词\n'; }
+    if (bad === 'foreign_workspace') summaryMarkdown = summaryMarkdown.replace('## 近期任务与项目路由', '## 近期任务与项目路由\n### outside-12345678');
+    if (bad === 'oversize') summaryMarkdown += `- ${'很'.repeat(9000)}\n`;
+    if (bad === 'sensitive') summaryMarkdown += '- 我有糖尿病\n';
+    const mock = fixture(home, { consolidate: { summaryMarkdown } });
     await withMock(mock, () => runWorker({ home, force: true }));
     const roll = listRollouts(home)[0];
     assert.equal(roll.retryCount, 3); assert(roll.failed); assert.equal(version(home), 0);
@@ -349,7 +352,7 @@ test('invalid extract schema retries three times without persisting raw output',
   const { home } = setup({ backend: 'mock' }); hold(home);
   const file = transcript([{ type: 'USER_INPUT', content: '实现一个基础模块' }]);
   await queue(home, file); unlink(path.join(home, 'state', 'worker.lock'));
-  const mock = fixture(home, { extract: { skip: false, summary: 'missing items' } });
+  const mock = fixture(home, { extract: { skip: false, topic: 'session', summary: 'missing items' } });
   await withMock(mock, () => runWorker({ home, force: true }));
   assert.equal(Object.values(readJSON(path.join(home, 'state', 'convs.json')))[0].retryCount, 3);
   assert.equal(listRollouts(home).length, 0);
@@ -378,8 +381,8 @@ test('strict JSON schemas cover all object properties and reject dynamic keys', 
   };
   for (const phase of ['extract', 'consolidate']) visit(readJSON(path.join(ROOT, 'schemas', `${phase}.schema.json`)));
   const schema = readJSON(path.join(ROOT, 'schemas', 'extract.schema.json'));
-  assert(matchesSchema({ skip: false, summary: '', items: [] }, schema));
-  assert(!matchesSchema({ skip: false, summary: '', items: [], surprise: true }, schema));
+  assert(matchesSchema({ skip: false, topic: 'session', summary: '', items: [] }, schema));
+  assert(!matchesSchema({ skip: false, topic: 'session', summary: '', items: [], surprise: true }, schema));
 });
 test('Codex arguments disable MCP/notify; stdin receives immediate EOF; output stays in memory', async () => {
   const { home, cfg } = setup();
@@ -433,21 +436,21 @@ test('memctl status/show/search/import/forget/history/rollback/export/wipe', asy
   const source = path.join(runDir, 'import.md'); atomicWrite(source, '# 习惯\n- 喜欢逐步说明\n- 同事电话13800138000\n- 喜欢逐步说明\n');
   assert.equal((await cli(home, 'import', source)).code, 0);
   const status = JSON.parse((await cli(home, 'status')).stdout); assert.equal(status.VERSION, 1); assert.equal(status.backend, 'local');
-  assert.equal(read(path.join(home, 'memory', 'global.md')).split('\n').filter(line => line === '- 喜欢逐步说明').length, 1);
+  assert.equal(read(path.join(home, 'memory', 'memory_summary.md')).split('\n').filter(line => line === '- 喜欢逐步说明').length, 1);
   assert.match((await cli(home, 'show', 'global')).stdout, /喜欢逐步说明/);
-  assert.match((await cli(home, 'search', '逐步')).stdout, /memory.*global.md/);
+  assert.match((await cli(home, 'search', '逐步')).stdout, /memory.*memory_summary.md/);
   assert.equal((await cli(home, 'forget', '逐步')).code, 0);
   assert.equal(version(home), 2); assert.match(read(path.join(home, 'memory', 'forget.txt')), /逐步/);
-  assert(!read(path.join(home, 'memory', 'global.md')).includes('喜欢逐步说明'));
+  assert(!read(path.join(home, 'memory', 'memory_summary.md')).includes('喜欢逐步说明'));
   assert.equal((await cli(home, 'rollback', '1')).code, 0);
-  assert.equal(version(home), 3); assert(!read(path.join(home, 'memory', 'global.md')).includes('喜欢逐步说明'));
+  assert.equal(version(home), 3); assert(!read(path.join(home, 'memory', 'memory_summary.md')).includes('喜欢逐步说明'));
   assert.match((await cli(home, 'history')).stdout, /rollback/);
   const dest = path.join(runDir, 'exported'); assert.equal((await cli(home, 'export', dest)).code, 0);
-  assert.equal(read(path.join(dest, 'global.md')), read(path.join(home, 'memory', 'global.md')));
-  const before = read(path.join(home, 'memory', 'global.md'));
+  assert.equal(read(path.join(dest, 'memory_summary.md')), read(path.join(home, 'memory', 'memory_summary.md')));
+  const before = read(path.join(home, 'memory', 'memory_summary.md'));
   const result = await cli(home, 'wipe', '--yes'); assert.equal(result.code, 0); assert.match(result.stdout, /手动删除/);
   const trash = fs.readdirSync(path.join(home, 'trash')); assert.equal(trash.length, 1);
-  assert.equal(read(path.join(home, 'trash', trash[0], 'memory', 'global.md')), before);
+  assert.equal(read(path.join(home, 'trash', trash[0], 'memory', 'memory_summary.md')), before);
   assert(!fs.existsSync(path.join(home, 'memory'))); assert(!fs.existsSync(path.join(home, 'state')));
 });
 test('git unavailable uses .bak and rollback restores as a new version', async () => {
@@ -455,9 +458,9 @@ test('git unavailable uses .bak and rollback restores as a new version', async (
   const env = { ...baseEnv, AGY_MEMORY_HOME: home, PATH: '', Path: '' };
   const source = path.join(runDir, 'offline-import.md'); atomicWrite(source, '- 喜欢完整推导\n');
   const first = await child('scripts/memctl.mjs', home, {}, env, ['import', source]); assert.equal(first.code, 0);
-  assert(fs.existsSync(path.join(home, 'memory', 'global.md.bak')));
+  assert(fs.existsSync(path.join(home, 'memory', 'memory_summary.md.bak')));
   const result = await child('scripts/memctl.mjs', home, {}, env, ['rollback', '1']); assert.equal(result.code, 0);
-  assert.equal(version(home), 2); assert(!read(path.join(home, 'memory', 'global.md')).includes('喜欢完整推导'));
+  assert.equal(version(home), 2); assert(!read(path.join(home, 'memory', 'memory_summary.md')).includes('喜欢完整推导'));
 });
 test('git commits override signing and identities; rollback accepts commit hashes', async () => {
   const { home } = setup();
@@ -465,7 +468,7 @@ test('git commits override signing and identities; rollback accepts commit hashe
   fs.appendFileSync(path.join(home, 'memory', '.git', 'config'), '\n[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = no-such-signing-program\n');
   const previousName = process.env.GIT_AUTHOR_NAME;
   process.env.GIT_AUTHOR_NAME = 'UNWANTED_IDENTITY_CANARY';
-  try { writeMemory(home, 'global.md', emptyGlobal.replace('## 沟通习惯', '## 沟通习惯\n- 喜欢查看公式推导')); commit(home, 'second'); }
+  try { writeMemory(home, 'memory_summary.md', emptySummary.replace('## 用户画像与偏好', '## 用户画像与偏好\n- 喜欢查看公式推导')); commit(home, 'second'); }
   finally { if (previousName === undefined) delete process.env.GIT_AUTHOR_NAME; else process.env.GIT_AUTHOR_NAME = previousName; }
   const result = spawnSync('git', ['log', '--format=%h|%an|%ae|%cn|%ce'], { cwd: path.join(home, 'memory'), encoding: 'utf8', windowsHide: true });
   assert.equal(result.status, 0);
@@ -473,7 +476,7 @@ test('git commits override signing and identities; rollback accepts commit hashe
   assert(lines.every(line => line.includes('|agy-memory|agy-memory@local|agy-memory|agy-memory@local')));
   const rollbackResult = await cli(home, 'rollback', lines[1].split('|')[0]);
   assert.equal(rollbackResult.code, 0); assert.equal(version(home), 3);
-  assert(!read(path.join(home, 'memory', 'global.md')).includes('喜欢查看公式推导'));
+  assert(!read(path.join(home, 'memory', 'memory_summary.md')).includes('喜欢查看公式推导'));
 });
 test('end-to-end privacy: queue, fast pin, extract, merge, logs, git and all MEM_HOME files', async () => {
   const { home } = setup({ backend: 'mock' }); hold(home);
@@ -487,14 +490,14 @@ test('end-to-end privacy: queue, fast pin, extract, merge, logs, git and all MEM
   const file = transcript([{ type: 'USER_INPUT', content: rawRequest }, { type: 'USER_INPUT', content: disease },
     { type: 'USER_INPUT', content: contact }, { type: 'GENERIC', content: generic },
     { type: 'PLANNER_RESPONSE', content: '完成配置模块核验', thinking: 'SECRET_THINKING_CANARY' }, { type: 'USER_INPUT', content: explicit }]);
-  const mock = fixture(home, { extract: { skip: false, summary: '完成项目配置核验', items: [
-    { text: '习惯回复先给结论', category: 'communication', scope: 'global', confidence: .8 },
-    { text: disease, category: 'workflow', scope: 'global', confidence: .9 },
-    { text: `配置密钥 ${key}`, category: 'tooling', scope: 'global', confidence: .9 },
-    { text: contact, category: 'project', scope: 'workspace', confidence: .9 },
-    { text: rawRequest, category: 'project', scope: 'workspace', confidence: .9 }] },
-    consolidate: { global: emptyGlobal.replace('## 沟通习惯', '## 沟通习惯\n- 习惯回复先给结论'), workspaces: [{ slug: ws.slug,
-      content: emptyProject(ws.slug).replace('## 项目概况', '## 项目概况\n- 使用配置校验流程') }] } });
+  const mock = fixture(home, { extract: { skip: false, topic: 'session', summary: '完成项目配置核验', items: [
+    { text: '习惯回复先给结论', category: 'preference', scope: 'global', status: 'habit', confidence: .8 },
+    { text: disease, category: 'tip', scope: 'global', status: 'habit', confidence: .9 },
+    { text: `配置密钥 ${key}`, category: 'tooling', scope: 'global', status: 'habit', confidence: .9 },
+    { text: contact, category: 'task', scope: 'task', status: 'completed', confidence: .9 },
+    { text: rawRequest, category: 'task', scope: 'task', status: 'completed', confidence: .9 }] },
+    consolidate: { summaryMarkdown: emptySummary.replace('## 用户画像与偏好', '## 用户画像与偏好\n- 习惯回复先给结论')
+      .replace('## 近期任务与项目路由', `## 近期任务与项目路由\n### ${ws.slug}\n#### 2026-11-29\n- [已完成] 使用配置校验流程`) } });
   await queue(home, file, explicit, wsPath);
   const pendingQueue = read(path.join(home, 'state', 'queue.jsonl'));
   assert(!pendingQueue.includes('PrivacyUserCanary')); assert(!pendingQueue.includes(explicit));
@@ -560,13 +563,13 @@ test('real-world regressions: quotes, slash commands, dev terms, PascalCase args
     { type: 'USER_INPUT', content: explicitProj }
   ]);
   const mock = fixture(home, {
-    extract: { skip: false, summary: '整理 /api/v1 接口与“简洁”规范', items: [
-      { text: '偏好以后回复先给结论，不说“我记住了”', category: 'communication', scope: 'global', confidence: 0.9 },
-      { text: '路由统一挂载在 /api/v1 下', category: 'project', scope: 'workspace', confidence: 0.9 }
+    extract: { skip: false, topic: 'session', summary: '整理 /api/v1 接口与“简洁”规范', items: [
+      { text: '偏好以后回复先给结论，不说“我记住了”', category: 'preference', scope: 'global', status: 'habit', confidence: 0.9 },
+      { text: '路由统一挂载在 /api/v1 下', category: 'task', scope: 'task', status: 'completed', confidence: 0.9 }
     ] },
     consolidate: {
-      global: emptyGlobal.replace('## 沟通习惯', '## 沟通习惯\n- 偏好以后回复先给结论，不说“我记住了”'),
-      workspaces: [{ slug: ws.slug, content: emptyProject(ws.slug).replace('## 约定与命令', '## 约定与命令\n- 路由统一挂载在 /api/v1 下') }]
+      summaryMarkdown: emptySummary.replace('## 用户画像与偏好', '## 用户画像与偏好\n- 偏好以后回复先给结论，不说“我记住了”')
+        .replace('## 近期任务与项目路由', `## 近期任务与项目路由\n### ${ws.slug}\n#### 2026-11-29\n- [已完成] 路由统一挂载在 /api/v1 下`)
     }
   });
   await queue(home, tfFile, explicitProj, ROOT);
@@ -578,8 +581,8 @@ test('real-world regressions: quotes, slash commands, dev terms, PascalCase args
   unlink(path.join(home, 'state', 'worker.lock'));
   await withMock(mock, () => runWorker({ home, force: true }));
   assert.match(read(path.join(home, 'memory', 'pinned.md')), new RegExp(`## 工作区：${ws.slug}[\\s\\S]*pnpm`));
-  assert.match(read(path.join(home, 'memory', 'global.md')), /不说“我记住了”/);
-  assert.match(read(path.join(home, 'memory', 'workspaces', `${ws.slug}.md`)), /\/api\/v1/);
+  assert.match(read(path.join(home, 'memory', 'memory_summary.md')), /不说“我记住了”/);
+  assert.match(read(path.join(home, 'memory', 'memory_summary.md')), /\/api\/v1/);
 
   // 5. codexExec also accepts array-shaped item.content
   const fakeArray = path.join(runDir, 'fake-codex-array.mjs');
@@ -597,8 +600,293 @@ test('real-world regressions: quotes, slash commands, dev terms, PascalCase args
     { name: 'run_command', args: { CommandLine: '"git status"' } }
   ] }]));
   assert.deepEqual(kwTf.stats, ['git']);
-  let g = appendUnverified(emptyGlobal, ['常用工具：read_file、run_command', '常用命令或文件后缀：.md']);
+  let g = appendUnverified(emptySummary, ['常用工具：read_file、run_command', '常用命令或文件后缀：.md']);
   g = appendUnverified(g, ['常用工具：read_file、edit_file', '常用命令或文件后缀：.mjs、git']);
   assert.equal(g.split('\n').filter(l => l.startsWith('- 常用工具：')).length, 1);
   assert(g.includes('- 常用工具：read_file、edit_file'));
+});
+
+test('v0.1 migration preserves every valid item, archives originals and is idempotent', () => {
+  const home = fs.mkdtempSync(path.join(runDir, 'migration-')), cfg = init(home);
+  const global = '\uFEFF# 全局记忆\n## 沟通习惯\n- 回复先给结论\n## 工作习惯\n- 修改前检查规格\n## 工具与环境\n- 使用 Windows 与 PowerShell\n## 禁忌与纠正\n- 避免自动部署\n## 待验证\n- 偶尔使用英文\n- 忘掉旧线索\n';
+  const slug = 'project-12345678';
+  const project = '# 项目记忆\n## 项目概况\n' + Array.from({ length: 12 }, (_, i) => `- 项目细节${i}`).join('\n') + '\n- 忘掉旧线索\n';
+  const recent = `# 近期跨窗口动态\n- [2026-11-27 | ${slug}] 完成基础模块\n- [2026-11-27 | ${slug}] 完成基础模块\n- [2026-11-28 | 全局] 整理学习资料\n`;
+  atomicWrite(path.join(home, 'memory', 'global.md'), global);
+  atomicWrite(path.join(home, 'memory', 'recent.md'), recent);
+  atomicWrite(path.join(home, 'memory', 'workspaces', `${slug}.md`), project);
+  atomicWrite(path.join(home, 'memory', 'forget.txt'), '忘掉\n');
+  initializeMemory(home, cfg);
+  const text = read(path.join(home, 'memory', 'memory_summary.md'));
+  const parts = sections(text);
+  assert.deepEqual(parts['用户画像与偏好'], ['- 回复先给结论', '- 修改前检查规格', '- 使用 Windows 与 PowerShell']);
+  assert.deepEqual(parts['通用经验与禁忌'], ['- 避免自动部署']);
+  assert.deepEqual(parts['待验证'], ['- 偶尔使用英文']);
+  assert(!text.includes('忘掉'));
+  const roll = listRollouts(home)[0];
+  assert(roll.consolidated); assert.equal(roll.summary, 'v0.1 项目记忆迁移归档');
+  assert.match(path.basename(roll.file), new RegExp(`^\\d{8}-0000-migrated-${slug}\\.md$`));
+  assert.deepEqual(roll.items.map(i => i.text), Array.from({ length: 12 }, (_, i) => `项目细节${i}`));
+  assert.equal(text.split('\n').filter(l => l.includes('详见 rollouts/')).length, 12);
+  assert.equal(text.split('\n').filter(l => l.includes('完成基础模块')).length, 1);
+  for (const name of ['global.md', 'recent.md', `workspaces/${slug}.md`]) {
+    const legacy = path.join(home, 'memory', 'legacy-v0.1', name);
+    assert(fs.existsSync(legacy)); assert(!fs.existsSync(path.join(home, 'memory', name)));
+  }
+  assert.equal(fs.readFileSync(path.join(home, 'memory', 'legacy-v0.1', 'global.md'), 'utf8'), global);
+  assert.equal(read(path.join(home, 'memory', 'legacy-v0.1', 'recent.md')), recent);
+  assert.equal(read(path.join(home, 'memory', 'legacy-v0.1', 'workspaces', `${slug}.md`)), project);
+  const beforeVersion = version(home);
+  initializeMemory(home, cfg);
+  assert.equal(read(path.join(home, 'memory', 'memory_summary.md')), text);
+  assert.equal(listRollouts(home).length, 1); assert.equal(version(home), beforeVersion);
+  assert(validateConsolidation({ summaryMarkdown: text }, { currentSummary: text, rollouts: [] }, home, cfg, ['忘掉']));
+});
+
+test('migration recovers originals already moved by an interrupted run', () => {
+  const home = fs.mkdtempSync(path.join(runDir, 'migration-recovery-')), cfg = init(home);
+  atomicWrite(path.join(home, 'memory', 'legacy-v0.1', 'global.md'), '# 全局记忆\n## 沟通习惯\n- 偏好逐步推导\n');
+  atomicWrite(path.join(home, 'memory', 'workspaces', 'lab-1234.md'), '# 项目\n- 实验使用串行测试\n');
+  initializeMemory(home, cfg);
+  assert(read(path.join(home, 'memory', 'memory_summary.md')).includes('偏好逐步推导'));
+  assert.equal(listRollouts(home)[0].items[0].text, '实验使用串行测试');
+});
+
+test('same workspace keeps readable topics and independent status routes; compose prioritizes current workspace', async () => {
+  const { home } = setup({ backend: 'mock' });
+  const ws = workspace(ROOT), day = new Date().toISOString().slice(0, 10);
+  for (const [topic, summary, text, status] of [
+    ['analog-opamp', '完成运放第六章推导', '运放练习已核对', 'completed'],
+    ['memory-plugin', '记忆插件正在重构', '插件路由仍在实现', 'in_progress']
+  ]) {
+    hold(home);
+    const file = transcript([{ type: 'USER_INPUT', content: `处理主题 ${topic}` }]);
+    const mock = fixture(home, { extract: { skip: false, topic, summary, items: [{ text, category: 'task', scope: 'task', status, confidence: .9 }] },
+      consolidate: { summaryMarkdown: emptySummary } });
+    const message = { ...payload(file), conversationId: topic === 'analog-opamp' ? id : 'cdef5678-1111-2222-3333-444455556666' };
+    await hook('stop', home, message); unlink(path.join(home, 'state', 'worker.lock'));
+    await withMock(mock, () => runWorker({ home, force: true }));
+  }
+  const rolls = listRollouts(home);
+  assert.equal(rolls.length, 2);
+  for (const r of rolls) { assert(path.basename(r.file).endsWith(`-${r.topic}.md`)); r.consolidated = false; writeRollout(r); }
+  writeJSON(path.join(home, 'config.json'), { ...init(home), backend: 'local' });
+  await runWorker({ home, force: true });
+  const text = read(path.join(home, 'memory', 'memory_summary.md'));
+  assert.match(text, /\[已完成\] 完成运放第六章推导/);
+  assert.match(text, /\[进行中\] 记忆插件正在重构/);
+  for (const r of rolls) assert(text.includes(`rollouts/${path.basename(r.file)}`));
+  assert.equal((sections(text)['用户画像与偏好'] || []).length, 0);
+  const other = insertRecentRoute(text, { slug: 'other-project', date: day, summary: '另一个窗口完成校验' });
+  const injection = compose({ summary: other, slug: ws.slug, archiveDir: path.join(home, 'rollouts') });
+  assert(injection.indexOf('完成运放') < injection.indexOf('另一个窗口'));
+  assert(injection.indexOf('记忆插件正在') < injection.indexOf('另一个窗口'));
+  assert(injection.includes(path.join(home, 'rollouts').replaceAll('\\', '/')));
+  assert(injection.includes('先核实实际源文件'));
+  assert(injection.includes('才按需读取该文件'));
+});
+
+test('private and nomem tags remove inline, multiline, nested and unclosed text before pinning and outbound data', async () => {
+  const { home } = setup(); hold(home);
+  const secrets = ['局部机密暗号999', 'NOMEM_LOCAL_CANARY', 'ASSISTANT_PRIVATE_CANARY'];
+  const input = `记住：以后回复先给结论<PrIvAtE>${secrets[0]}\n我有糖尿病</pRiVaTe>[NoMem]${secrets[1]}[/NOMEM]`;
+  const file = transcript([{ type: 'USER_INPUT', content: input }, { type: 'PLANNER_RESPONSE', content: `完成说明<private>${secrets[2]}</private>` }]);
+  const parsed = readTranscript(file), sent = outboundTranscript(parsed);
+  assert.equal(parsed.latestUser, '记住：以后回复先给结论');
+  for (const token of secrets) { assert(!sent.includes(token)); assert(!JSON.stringify(parsed).includes(token)); }
+  assert.equal(redact('前<private>隐藏[nomem]嵌套[/nomem]</private>后'), '前后');
+  assert.equal(redact('前[nomem]跨\n行[/nomem]后'), '前后');
+  assert.equal(redact('前<PRIVATE>直到末尾'), '前');
+  assert.equal(redact('前[nomem]直到末尾'), '前');
+  assert.equal(safeText('正常<private>我有糖尿病</private>偏好'), '正常偏好');
+  await queue(home, file, input); unlink(path.join(home, 'state', 'worker.lock'));
+  await runWorker({ home, force: true });
+  assert(read(path.join(home, 'memory', 'pinned.md')).includes('用户偏好：回复先给结论'));
+  for (const source of walk(home)) for (const token of secrets) assert(!fs.readFileSync(source, 'utf8').includes(token), 'local privacy leak');
+});
+
+test('180-day retention protects references and missing archive suffixes normalize without rejection', async () => {
+  const { home, cfg } = setup();
+  for (const name of ['protected.md', 'expired.md', 'young.md']) seedRollout(home, { file: path.join(home, 'rollouts', name),
+    consolidated: true, createdAt: Date.now() - (name === 'young.md' ? 179 : 181) * 86400_000 });
+  let summary = insertRecentRoute(emptySummary, { slug: 'global', date: '2026-01-01', summary: '保留旧任务指针', rolloutRelPath: 'rollouts/protected.md' });
+  atomicWrite(path.join(home, 'memory', 'memory_summary.md'), summary);
+  await runWorker({ home, force: true });
+  assert(fs.existsSync(path.join(home, 'rollouts', 'protected.md')));
+  assert(!fs.existsSync(path.join(home, 'rollouts', 'expired.md')));
+  assert(fs.existsSync(path.join(home, 'rollouts', 'young.md')));
+  const output = { summaryMarkdown: summary.replace('rollouts/protected.md', 'rollouts/fake.md').replaceAll('\n', '  \r\n') };
+  assert(validateConsolidation(output, { currentSummary: summary, rollouts: [] }, home, cfg, []));
+  assert(!output.summaryMarkdown.includes('rollouts/fake.md'));
+  assert(output.summaryMarkdown.includes('保留旧任务指针'));
+  summary = summary.replace('## 待验证', '## 待验证\n- 不应恢复 | 详见 rollouts/expired.md');
+  writeMemory(home, 'memory_summary.md', summary); commit(home, 'snapshot');
+  const target = version(home);
+  await cli(home, 'import', transcript([]));
+  const result = await cli(home, 'rollback', String(target));
+  assert.equal(result.code, 0);
+  assert(!read(path.join(home, 'memory', 'memory_summary.md')).includes('rollouts/expired.md'));
+});
+
+test('consolidation validates hierarchy, slug provenance, status, safe single lines and exact headings', () => {
+  const { home, cfg } = setup();
+  const summary = insertRecentRoute(emptySummary, { slug: 'known-workspace', date: '2026-11-29', summary: '有效任务' });
+  const input = { currentSummary: summary, rollouts: [{ slug: 'new-workspace' }] };
+  assert(validateConsolidation({ summaryMarkdown: summary.replace('known-workspace', 'new-workspace') }, input, home, cfg));
+  for (const text of [summary.replace('known-workspace', 'foreign-workspace'), summary.replace('#### 2026-11-29', '#### yesterday'),
+    summary.replace('[已完成]', '[未开始]'), summary.replace('- [已完成]', '  - [已完成]'),
+    summary.replace('## 用户画像与偏好', '## 用户画像与偏好\n### known-workspace'),
+    summary + '正文散文\n', summary + '# 额外标题\n', summary.replace('## 通用经验与禁忌', '## 通用经验与禁忌\n- 项目位于 /srv/private'),
+    summary.replace('## 待验证', '## 待验证\n- <private>隐藏</private>')]) {
+    assert.equal(validateConsolidation({ summaryMarkdown: text }, input, home, cfg), false, text);
+  }
+  assert(validateConsolidation({ summaryMarkdown: summary.replace('有效任务', '保持“引号”和 /compact /api/v1，延长 rollouts/ 目录保留期，使用 Promise.race mobile email phone 邮箱 电话 voting') }, input, home, cfg));
+  assert(validateConsolidation({ summaryMarkdown: summary.replace('[已完成]', '[completed]') }, input, home, cfg));
+  const suffixed = { summaryMarkdown: summary.replace('### known-workspace', '### known-workspace-topic-a') };
+  assert(validateConsolidation(suffixed, input, home, cfg));
+  assert(suffixed.summaryMarkdown.includes('### known-workspace\n'));
+  assert.equal(validateConsolidation({ summaryMarkdown: summary.replace('有效任务', '非法路径 rollouts/../secret.md') }, input, home, cfg), false);
+});
+
+test('compose trims complete lines and every empty nested heading at all budgets', () => {
+  let summary = emptySummary;
+  for (let i = 0; i < 7; i++) summary = insertRecentRoute(summary, { slug: i % 2 ? 'other' : 'here', date: `2026-11-${20 + i}`, summary: `任务条目${i}` });
+  const full = compose({ summary, slug: 'here' });
+  assert(full.includes('较早历史索引'));
+  for (let budget = PREFIX.length; budget <= full.length; budget++) {
+    const text = compose({ summary, slug: 'here', budget });
+    if (!text) continue;
+    assert(text.length <= budget); assert(text.split('\n').at(-1).startsWith('- '));
+    const lines = text.split('\n').filter(l => /^##/.test(l) || l.startsWith('- '));
+    for (let i = 0; i < lines.length; i++) if (lines[i].startsWith('#')) {
+      const level = lines[i].match(/^#+/)[0].length;
+      let bullet = false;
+      for (let j = i + 1; j < lines.length; j++) {
+        if (lines[j].startsWith('- ')) { bullet = true; break; }
+        if (lines[j].match(/^#+/)?.[0].length <= level) break;
+      }
+      assert(bullet, 'empty heading');
+    }
+  }
+  const global = insertRecentRoute(emptySummary, { slug: '', date: '2026-11-29', summary: '全局近期任务' });
+  assert(compose({ summary: global }).includes('## 当前工作区近期路由'));
+});
+
+test('processedSize skips unchanged transcripts and prunes inactive conversation entries', async () => {
+  const { home } = setup(); hold(home);
+  const file = transcript([{ type: 'USER_INPUT', content: '核对免重读逻辑' }]);
+  await queue(home, file); unlink(path.join(home, 'state', 'worker.lock'));
+  await runWorker({ home, force: true });
+  const convsFile = path.join(home, 'state', 'convs.json'), convs = readJSON(convsFile);
+  convs['deadbeef-1234'] = { ...convs[id], lastStopTs: Date.now() - 61 * 86400_000 };
+  writeJSON(convsFile, convs);
+  const original = fs.readFileSync;
+  let count = 0;
+  fs.readFileSync = function(source, ...args) { if (source === file) count++; return original.call(this, source, ...args); };
+  try { await runWorker({ home, force: true }); } finally { fs.readFileSync = original; }
+  assert.equal(count, 0); assert(!readJSON(convsFile)['deadbeef-1234']);
+});
+
+test('BOM compatibility, all forward compatible Codex flags and strict schema enums', () => {
+  const { home, cfg } = setup();
+  const file = path.join(home, 'state', 'bom.json');
+  atomicWrite(file, '\uFEFF{"safe":true}'); assert.equal(read(file), '{"safe":true}'); assert.deepEqual(readJSON(file), { safe: true });
+  assert.equal(readTranscript(transcript(['\uFEFF' + JSON.stringify({ type: 'USER_INPUT', content: 'BOM可见内容' })])).users[0], 'BOM可见内容');
+  const args = codexArgs(home, cfg, 'extract');
+  assert(!args.includes('--disable'));
+  for (const feature of ['memories', 'plugins', 'apps', 'browser_use', 'computer_use', 'shell_tool', 'multi_agent', 'hooks', 'image_generation']) {
+    const at = args.indexOf(`features.${feature}=false`); assert(at > 0); assert.equal(args[at - 1], '-c');
+  }
+  assert(args.includes('model_reasoning_effort="low"')); assert(args.includes('--sandbox')); assert(args.includes('read-only'));
+  const schema = readJSON(path.join(ROOT, 'schemas', 'extract.schema.json'));
+  const valid = { skip: false, topic: 'test-topic', summary: '', items: [{text:'普通任务', category:'task', scope:'task', status:'completed', confidence:.8}] };
+  assert(matchesSchema(valid, schema));
+  for (const [key, value] of [['category', 'project'], ['scope', 'workspace'], ['status', 'pending'], ['confidence', 1.1]]) {
+    assert(!matchesSchema({ ...valid, items: [{ ...valid.items[0], [key]: value }] }, schema));
+  }
+});
+
+test('installer copies all v0.2 files to isolated directories and manifest uses official fields', async () => {
+  const { home } = setup(), target = path.join(runDir, 'installed-plugin');
+  const result = await child('scripts/install.mjs', home, {}, { AGY_MEMORY_PLUGIN_DIR: target }, ['install']);
+  assert.equal(result.code, 0, result.stderr);
+  for (const dir of ['lib', 'hooks', 'worker', 'scripts', 'schemas', 'rules', 'skills']) {
+    for (const source of walk(path.join(ROOT, dir))) assert.equal(read(path.join(target, path.relative(ROOT, source))), read(source));
+  }
+  assert.equal(readJSON(path.join(target, 'plugin.json')).version, '0.2.0');
+  // https://antigravity.google/schemas/v1/plugin.json (checked 2026-11-29).
+  const allowed = ['$schema','name','displayName','display_name','description','version','disabled','logo','suggestedPrompts','suggested_prompts','skills','author','homepage','repository','license','keywords','extensions','source','sourcePath','source_path'];
+  assert(Object.keys(readJSON(path.join(target, 'plugin.json'))).every(key => allowed.includes(key)));
+  atomicWrite(path.join(home, 'memory', 'pinned.md'), '# 明确偏好\n## 全局\n- 喜欢具体例子\n');
+  const output = await child(path.relative(ROOT, path.join(target, 'hooks', 'session-start.mjs')), home, { workspacePaths: [ROOT] });
+  assert.equal(output.code, 0);
+  const text = JSON.parse(output.stdout).injectSteps[0].systemMessage.systemMessage;
+  assert(text.includes(path.join(home, 'rollouts').replaceAll('\\', '/')));
+  const stop = await child(path.relative(ROOT, path.join(target, 'hooks', 'stop.mjs')), home, {});
+  assert.deepEqual(JSON.parse(stop.stdout), { decision: 'allow' });
+  const hooks = readJSON(path.join(target, 'hooks.json'));
+  assert.deepEqual(Object.keys(hooks), ['agy-memory']);
+  assert.deepEqual(Object.keys(hooks['agy-memory']), ['SessionStart', 'Stop']);
+});
+
+test('local merge advances the same topic while preserving other tasks and legacy pending items', () => {
+  const { home, cfg } = setup();
+  const oldFile = 'rollouts/20261127-0000-abcd1234-memory-plugin.md';
+  const newFile = 'rollouts/20261129-0000-abcd1234-memory-plugin.md';
+  let summary = insertRecentRoute(emptySummary, { slug: 'here', date: '2026-11-27', status: '进行中', summary: '插件尚在实现', rolloutRelPath: oldFile });
+  summary = insertRecentRoute(summary, { slug: 'here', date: '2026-11-28', status: '计划', summary: '运放练习待完成', rolloutRelPath: 'rollouts/20261128-0000-abcd1234-analog-opamp.md' });
+  const input = { currentSummary: summary, pinned: '', forget: [], rollouts: [{ file: newFile, topic: 'memory-plugin', slug: 'here', date: '2026-11-29', summary: '插件已完成核验',
+    items: [{ text: '实现已完成', scope: 'task', status: 'completed' }] }] };
+  const result = localConsolidate(input, cfg).summaryMarkdown;
+  assert(!result.includes('插件尚在实现')); assert(result.includes('[已完成] 插件已完成核验'));
+  assert(result.includes('[计划] 运放练习待完成'));
+  seedRollout(home, { items: [{ text: '旧工作区条目', scope: 'workspace', category: 'project', confidence: .8 }] });
+  const legacy = listRollouts(home)[0].items[0];
+  assert.equal(legacy.scope, 'task'); assert.equal(legacy.status, 'in_progress'); assert.equal(legacy.category, 'task');
+});
+
+test('v0.2 CLI aliases, scoped views, search, export and forget cover summary and archives', async () => {
+  const { home } = setup();
+  const slug = workspace(ROOT).slug;
+  let summary = emptySummary;
+  for (const [ws, date, text] of [[slug, '2026-11-20', '遗忘样本历史任务'], [slug, '2026-11-29', '遗忘样本当前任务'], ['other', '2026-11-29', '其他工作区内容']]) {
+    summary = insertRecentRoute(summary, { slug: ws, date, summary: text }, Infinity, 1);
+  }
+  writeMemory(home, 'memory_summary.md', summary);
+  seedRollout(home, { topic: 'cli-test', summary: '遗忘样本归档摘要', items: [{ text: '遗忘样本归档条目', scope: 'task', category: 'task', status: 'completed', confidence: .9 }] });
+  const shown = (await cli(home, 'show')).stdout;
+  assert.equal(shown, (await cli(home, 'show', 'global')).stdout);
+  assert.equal(shown, (await cli(home, 'show', 'summary')).stdout);
+  const recent = (await cli(home, 'show', 'recent')).stdout;
+  assert(recent.includes('当前任务')); assert(!recent.includes('历史任务'));
+  const scoped = (await cli(home, 'show', 'workspace', ROOT)).stdout;
+  assert(scoped.includes('历史任务') && scoped.includes('当前任务')); assert(!scoped.includes('其他工作区内容'));
+  const found = (await cli(home, 'search', '遗忘样本')).stdout;
+  assert(found.includes('memory_summary.md') && found.includes('rollouts'));
+  const dest = path.join(runDir, 'v02-export');
+  assert.equal((await cli(home, 'export', dest)).code, 0);
+  for (const roll of listRollouts(home)) assert.equal(read(path.join(dest, 'rollouts', path.basename(roll.file))), read(roll.file));
+  assert(fs.existsSync(path.join(dest, 'forget.txt')));
+  assert.equal((await cli(home, 'forget', '遗忘样本')).code, 0);
+  assert(!read(path.join(home, 'memory', 'memory_summary.md')).includes('遗忘样本'));
+  for (const roll of listRollouts(home)) { assert(!roll.summary.includes('遗忘样本')); assert(!roll.items.some(i => i.text.includes('遗忘样本'))); }
+  assert(read(path.join(home, 'memory', 'forget.txt')).includes('遗忘样本'));
+});
+
+test('topic filenames sanitize sensitive and forgotten text and append step indices on collision', async () => {
+  const { home } = setup({ backend: 'mock' });
+  atomicWrite(path.join(home, 'memory', 'forget.txt'), 'blocked-topic\n');
+  const file = transcript([{ type: 'USER_INPUT', content: '检查当前模块' }]);
+  for (const topic of ['blocked-topic', 'salary-details', 'Useful Topic', 'Useful Topic']) {
+    fs.appendFileSync(file, JSON.stringify({ type: 'USER_INPUT', content: '继续核验模块' }) + '\n');
+    hold(home); await queue(home, file); unlink(path.join(home, 'state', 'worker.lock'));
+    const mock = fixture(home, { extract: { skip: false, topic, summary: '完成模块核验', items: [] } });
+    await withMock(mock, () => runWorker({ home, force: true }));
+  }
+  const names = listRollouts(home).map(r => path.basename(r.file));
+  assert.equal(names.length, 4);
+  assert.equal(names.filter(n => /-session(?:-\d+)?\.md$/.test(n)).length, 2);
+  assert.equal(names.filter(n => /-useful-topic(?:-\d+)?\.md$/.test(n)).length, 2);
+  assert(names.some(n => /-useful-topic-\d+\.md$/.test(n)));
+  assert(!names.some(n => /blocked|salary/i.test(n)));
 });

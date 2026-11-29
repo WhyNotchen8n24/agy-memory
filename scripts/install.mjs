@@ -15,7 +15,7 @@ const FILES = [
   'worker/worker.mjs', 'scripts/memctl.mjs', 'scripts/bench-hooks.mjs', 'scripts/install.mjs',
   'lib/backend.mjs', 'lib/compose.mjs', 'lib/heuristics.mjs', 'lib/hook-util.mjs',
   'lib/io.mjs', 'lib/paths.mjs', 'lib/redact.mjs', 'lib/sensitive-words.mjs',
-  'lib/store.mjs', 'lib/transcript.mjs'
+  'lib/store.mjs', 'lib/summary.mjs', 'lib/transcript.mjs'
 ];
 
 function pluginDir(env = process.env) {
@@ -30,7 +30,7 @@ function doctor(target, home) {
   const manifestOk = manifest?.name === 'agy-memory';
   const gitOk = spawnSync('git', ['--version'], { windowsHide: true, timeout: 5000 }).status === 0;
   const cfg = init(home);
-  initializeMemory(home);
+  initializeMemory(home, cfg);
   const codexBin = findCodex(cfg);
 
   console.log(`[${nodeOk ? 'OK' : 'FAIL'}] Node.js: ${process.version} (要求 >= 20)`);
