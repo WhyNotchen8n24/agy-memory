@@ -1,6 +1,6 @@
 ---
 name: memory
-description: 查看、搜索、同步、遗忘、暂停或管理本机记忆，回溯过往对话的代码、命令、资料原文并导出干净笔记。
+description: 查看、搜索、同步、遗忘、暂停或管理本机记忆，回溯历史代码与资料，填入、更换或清除备用 DeepSeek API Key。
 ---
 
 平时由插件自动学习，不为记习惯运行命令，不说“我记住了”。
@@ -15,6 +15,8 @@ description: 查看、搜索、同步、遗忘、暂停或管理本机记忆，�
 以 SKILL.md 所在目录为起点向上两级，定位插件根目录，拼出 scripts/memctl.mjs 的绝对路径。
 例如 Node 路径表达式：path.resolve(path.dirname(skillAbsolutePath), '..', '..', 'scripts', 'memctl.mjs')。
 执行 `node "<解析得到的绝对路径>" <子命令>`，**禁止**按当前工作区运行 `./scripts/memctl.mjs`。
+
+用户点击“填入备用 DeepSeek API Key”或要求配置、更换 Key 时，直接用原生 run_command 执行 `node "<插件根目录>/scripts/memctl.mjs" set-key`，设置 WaitMsBeforeAsync: 10000、NotificationTimeoutSeconds: 120。让用户在弹出的 Windows 遮罩框内操作；若命令转入后台，等待同一命令完成，不重复启动。收到明确清除请求时运行同一路径的 `clear-key`。聊天中绝不索取、显示或复述 Key，也不代用户通过命令行或管道传入。
 
 支持 status、show [summary|global|pinned|recent|workspace <path>]、search <query>、forget <query>、sync、pause、resume、history、rollback <commit-or-version>、export <目标目录>、import <md文件路径>、wipe --yes。
 show 默认 summary，global 为兼容别名；recent 输出近期路由；workspace 输出指定工作区近期路由和较早索引。

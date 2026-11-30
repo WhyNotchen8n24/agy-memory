@@ -1,13 +1,13 @@
 {
   "name": "agy-memory",
   "displayName": "AGY Memory",
-  "version": "0.3.0",
-  "description": "轻量全自动跨窗口记忆：后台从对话中学习沟通与工作习惯，新开窗口自动带上习惯与近期动态，支持按需流式找回过往代码资料与导出干净笔记。纯本机存储，零常驻进程。",
+  "version": "0.4.0",
+  "description": "Windows 跨窗口记忆：自动接上近期任务，按需找回历史原文和代码。零配置优先调用本机 Codex CLI，再试 Antigravity CLI，可填入备用 DeepSeek API Key，最后由本地规则接手。",
   "author": {
     "name": "WhyNotchen8n24",
     "url": "https://github.com/WhyNotchen8n24"
   },
   "homepage": "https://github.com/WhyNotchen8n24/agy-memory",
   "repository": "https://github.com/WhyNotchen8n24/agy-memory",
-  "suggestedPrompts": ["你记得我哪些习惯？", "帮我找回以前写过的某段代码", "同步并查看记忆状态"]
+  "suggestedPrompts": ["你记得我哪些习惯？", "帮我找回以前写过的某段代码", "填入备用 DeepSeek API Key"]
 }

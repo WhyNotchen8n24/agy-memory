@@ -7,6 +7,8 @@ import { sections, workspaceBlocks, renderSummary } from '../lib/summary.mjs';
 import { safeText, forgotten } from '../lib/redact.mjs';
 import { runWorker } from '../worker/worker.mjs';
 import { readTranscript } from '../lib/transcript.mjs';
+import { readiness, backendState, resetProviderBackoff } from '../lib/backend.mjs';
+import { writeApiKey, deleteApiKey, promptAndSaveApiKey } from '../lib/vault.mjs';
 
 const [command = 'status', ...args] = process.argv.slice(2);
 const home = memHome();
@@ -23,8 +25,29 @@ try {
   if (['recall', 'chat'].includes(command)) {
     const recall = await import('../lib/recall.mjs');
     console.log(recall[command](home, cfg, args));
+  } else if (command === 'set-key' || command === 'clear-key') {
+    if (args.length && !(command === 'set-key' && args.length === 1 && args[0] === '--stdin')) throw new Error('密钥管理参数无效');
+    let result;
+    if (command === 'clear-key') result = deleteApiKey();
+    else if (!args.length) result = promptAndSaveApiKey();
+    else {
+      const chunks = [];
+      let size = 0;
+      for await (const chunk of process.stdin) {
+        size += chunk.length;
+        if (size > 4096) throw new Error('输入超出上限');
+        chunks.push(chunk);
+      }
+      const raw = Buffer.concat(chunks);
+      try { result = writeApiKey(raw); } finally { raw.fill(0); for (const chunk of chunks) chunk.fill(0); }
+    }
+    const messages = { saved: '备用 API Key 已提交生效，将按 codex -> agy -> deepseek -> local 自动顺延。',
+      cleared: '已清除系统凭据库中的备用 API Key。', empty: '未输入内容，保留原状。', cancelled: '已取消输入。', timeout: '已取消输入。' };
+    if (!Object.hasOwn(messages, result.action)) throw new Error('无法更新 Windows 系统凭据，请检查凭据库权限后重试');
+    if (result.ok) resetProviderBackoff(home);
+    console.log(messages[result.action]);
   } else if (command === 'status') {
-    const state = readJSON(path.join(home, 'state', 'backend.json'));
+    const state = backendState(home), ready = readiness(cfg);
     const pending = new Set();
     for (const line of read(path.join(home, 'state', 'queue.jsonl')).split('\n')) {
       try { pending.add(JSON.parse(line).conversationId); } catch {}
@@ -36,8 +59,13 @@ try {
       if (readTranscript(tfPath, conv.processedStepIdx, cfg.incognitoMarker).users.length) pending.add(id);
     }
     console.log(JSON.stringify({ home, VERSION: version(home), lastConsolidateTs: state.lastConsolidateTs || null,
-      backend: cfg.backend === 'codex' ? state.status || 'codex' : cfg.backend,
-      backoffUntil: state.backoffUntil || 0, todayCalls: state.day === new Date().toISOString().slice(0, 10) ? state.calls || 0 : 0,
+      backend: ['auto','codex','agy','deepseek'].includes(cfg.backend) ? state.lastBackend || cfg.backend : cfg.backend,
+      backoffUntil: state.providers.codex.nextRetryAt, todayCalls: state.count, lastBackend: state.lastBackend,
+      cascadeOrder: ready.activeCascade, providers: {
+        codex: { available: ready.codexAvailable, ...state.providers.codex },
+        agy: { available: ready.agyAvailable, ...state.providers.agy },
+        deepseek: { configured: ready.deepseekConfigured, ...state.providers.deepseek }
+      },
       pendingConversations: pending.size,
       paused: fs.existsSync(path.join(home, 'state', 'paused')) }, null, 2));
   } else if (command === 'show') {

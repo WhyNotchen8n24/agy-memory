@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
+import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { ROOT, init, memHome, workspace, encodePath, decodePath, excluded } from '../lib/paths.mjs';
 import { read, readJSON, atomicWrite, writeJSON, mkdir, unlink, acquireLock, releaseLock, alive, log } from '../lib/io.mjs';
@@ -11,15 +15,16 @@ import { redact, minimize, isSensitive, safeText } from '../lib/redact.mjs';
 import { readTranscript, outboundTranscript, unpackArgs } from '../lib/transcript.mjs';
 import { compose, PREFIX } from '../lib/compose.mjs';
 import { isExplicit, preference, localExtract, localConsolidate, appendUnverified } from '../lib/heuristics.mjs';
-import { backend, codexArgs, codexExec, matchesSchema } from '../lib/backend.mjs';
+import { backend, codexArgs, codexExec, matchesSchema, agyArgs, findAgy, findCodex, backendState, deepseekExec } from '../lib/backend.mjs';
+import * as vault from '../lib/vault.mjs';
 import { initializeMemory, emptySummary, validateConsolidation, version, listRollouts, writeRollout, commit, writeMemory, gitAvailable } from '../lib/store.mjs';
 import { sections, insertRecentRoute } from '../lib/summary.mjs';
 import { runWorker } from '../worker/worker.mjs';
 import { collectSessions, updateCatalog, streamLines, recall, chat } from '../lib/recall.mjs';
 import { pathToFileURL } from 'node:url';
 
-mkdir(path.join(ROOT, '.runtime'));
-const runDir = fs.mkdtempSync(path.join(ROOT, '.runtime', 'tests-'));
+const runDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-memory-tests-'));
+process.env.AGY_MEMORY_CRED_TARGET = 'agy-memory:__test_' + randomUUID() + '__';
 process.env.AGY_MEMORY_BRAIN_DIRS = path.join(runDir, 'empty-brain');
 mkdir(process.env.AGY_MEMORY_BRAIN_DIRS);
 const baseEnv = { ...process.env, ANTIGRAVITY_SUBAGENT: '', ANTIGRAVITY_PARENT_CONVERSATION_ID: '' };
@@ -37,7 +42,7 @@ function transcript(rows) {
 }
 function child(script, home, payload, env = {}, args = []) {
   return new Promise((resolve, reject) => {
-    const proc = spawn(process.execPath, [path.join(ROOT, script), ...args], { env: { ...baseEnv, AGY_MEMORY_HOME: home, ...env }, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const proc = spawn(process.execPath, [path.resolve(ROOT, script), ...args], { env: { ...baseEnv, AGY_MEMORY_HOME: home, ...env }, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '', stderr = '';
     const timer = setTimeout(() => { proc.kill(); reject(new Error('child timeout')); }, 15_000);
     proc.stdout.on('data', data => stdout += data);
@@ -361,18 +366,21 @@ test('invalid extract schema retries three times without persisting raw output',
   assert.equal(Object.values(readJSON(path.join(home, 'state', 'convs.json')))[0].retryCount, 3);
   assert.equal(listRollouts(home).length, 0);
 });
-test('backend missing codex falls back, writes cooldown, and cooldown/daily limit bypass spawn', async () => {
+test('missing codex skips, execution failures back off, and cooldown/daily limit bypass spawn', async () => {
   const { home, cfg } = setup({ backend: 'codex', codexPath: path.join(runDir, 'nonexistent-codex') });
   const value = readTranscript(transcript([{ type: 'USER_INPUT', content: '检查代码' }]));
   let result = await backend('extract', { slug: '', transcript: outboundTranscript(value), forget: [] }, home, cfg, value);
   assert.equal(result.backend, 'local');
-  const file = path.join(home, 'state', 'backend.json'), state = readJSON(file);
-  assert(state.backoffUntil > Date.now()); assert.equal(state.calls, 0);
+  const file = path.join(home, 'state', 'backend.json');
+  assert.equal(readJSON(file).providers.codex.failCount, 0);
+  result = await backend('extract', { forget: [] }, home, { ...cfg, codexPath: process.execPath }, value);
+  const state = readJSON(file);
+  assert(state.providers.codex.nextRetryAt > Date.now()); assert.equal(state.count, 0);
   result = await backend('extract', { forget: [] }, home, { ...cfg, codexPath: process.execPath }, value);
   assert.equal(result.backend, 'local'); assert.deepEqual(readJSON(file), state);
   writeJSON(file, { day: new Date().toISOString().slice(0, 10), calls: 30, backoffUntil: 0 });
   result = await backend('extract', { forget: [] }, home, { ...cfg, codexPath: process.execPath }, value);
-  assert.equal(result.backend, 'local'); assert.equal(readJSON(file).calls, 30);
+  assert.equal(result.backend, 'local'); assert.equal(readJSON(file).providers.codex.count, 30);
 });
 test('strict JSON schemas cover all object properties and reject dynamic keys', () => {
   const visit = schema => {
@@ -817,7 +825,7 @@ test('installer copies all v0.2 files to isolated directories and manifest uses 
   for (const dir of ['lib', 'hooks', 'worker', 'scripts', 'schemas', 'rules', 'skills']) {
     for (const source of walk(path.join(ROOT, dir))) assert.equal(read(path.join(target, path.relative(ROOT, source))), read(source));
   }
-  assert.equal(readJSON(path.join(target, 'plugin.json')).version, '0.3.0');
+  assert.equal(readJSON(path.join(target, 'plugin.json')).version, '0.4.0');
   // https://antigravity.google/schemas/v1/plugin.json (checked 2026-11-29).
   const allowed = ['$schema','name','displayName','display_name','description','version','disabled','logo','suggestedPrompts','suggested_prompts','skills','author','homepage','repository','license','keywords','extensions','source','sourcePath','source_path'];
   assert(Object.keys(readJSON(path.join(target, 'plugin.json'))).every(key => allowed.includes(key)));
@@ -1256,4 +1264,244 @@ test('v0.3 third-party audit: backslash/quote queries, dev health/diagnostics te
   await child('scripts/install.mjs',home,{},{AGY_MEMORY_PLUGIN_DIR:isolatedPlugin},['install']);
   await child(path.relative(ROOT,path.join(isolatedPlugin,'hooks','session-start.mjs')),home,{workspacePaths:[ROOT]});
   assert.equal(fs.existsSync(path.join(isolatedPlugin,'.runtime')),false,'installed plugin directory must not write .runtime cache on C drive');
+});
+
+test('v0.4 upgrades old configs, strips secrets and honors explicitly selected v2 engines', () => {
+  const { home } = setup(), file = path.join(home, 'config.json');
+  const key = randomUUID();
+  for (const [original, expected] of [
+    [{ backend: 'codex' }, 'auto'], [{}, 'auto'], [{ backend: 'local' }, 'local'],
+    [{ configVersion: 2, backend: 'codex' }, 'codex'], [{ configVersion: 2, backend: 'deepseek' }, 'deepseek'],
+    [{ configVersion: 2, backend: 'unknown' }, 'auto']
+  ]) {
+    writeJSON(file, { ...original, idleMinutes: 17, apiKey: key, deepseekApiKey: key, openaiApiKey: key, secret: key, token: key });
+    const cfg = init(home);
+  assert.equal(cfg.backend, expected); assert.equal(cfg.configVersion, 2); assert.equal(cfg.idleMinutes, 17);
+    assert.equal(cfg.deepseekTimeoutSec, 60); assert.equal(cfg.agyModel, '');
+    assert(!read(file).includes(key)); assert.deepEqual(readJSON(file), cfg);
+  }
+});
+
+test('v0.4 session-start does not spawn worker when pinned.md is an existing 0-byte file', async () => {
+  const { home, cfg } = setup();
+  initializeMemory(home, cfg);
+  atomicWrite(path.join(home, 'memory', 'pinned.md'), '');
+  const start = await child('hooks/session-start.mjs', home, { workspacePaths: [ROOT] });
+  assert.equal(start.code, 0, start.stderr);
+  await sleep(120);
+  assert.equal(fs.existsSync(path.join(home, 'logs', 'worker.log')), false);
+  assert.equal(fs.existsSync(path.join(home, 'state', 'worker.lock')), false);
+});
+
+test('v0.4 agy executable discovery ignores extensionless shims and keeps quoted Windows command lines bounded', () => {
+  const { home, cfg } = setup(), bin = path.join(home, 'bin'), env = { PATH: bin, LOCALAPPDATA: home };
+  atomicWrite(path.join(bin, 'agy'), ''); atomicWrite(path.join(bin, 'codex'), '');
+  assert.equal(findAgy(cfg, env), null);
+  if (process.platform === 'win32') {
+    assert.equal(findCodex(cfg, env), null);
+    atomicWrite(path.join(bin, 'codex.cmd'), ''); assert.equal(findCodex(cfg, env), path.join(bin, 'codex.cmd'));
+    atomicWrite(path.join(bin, 'codex.exe'), ''); assert.equal(findCodex(cfg, env), path.join(bin, 'codex.exe'));
+  }
+  atomicWrite(path.join(bin, 'agy.exe'), ''); assert.equal(findAgy(cfg, env), path.join(bin, 'agy.exe'));
+  const input = { transcript: 'SHOULD_DROP' + 'x'.repeat(35_000) + 'TAIL_MARK' };
+  const args = agyArgs(home, cfg, 'extract', input);
+  for (const arg of ['--disable-slash-commands','--output-format=json','--json-schema=' + path.join(home,'state','schema-extract.json'),'--effort=low','--print-timeout=90s']) assert(args.includes(arg));
+  assert(!args.includes('--sandbox')); assert(!args.some(a => a.startsWith('--model')));
+  assert(args.at(-1).startsWith('-p=[agy-memory-internal] #nomem\n'));
+  assert(args.at(-1).includes('TAIL_MARK')); assert(!args.at(-1).includes('SHOULD_DROP')); assert(args.join(' ').length < 28_000);
+  const quoted = agyArgs(home, { ...cfg, agyModel: 'chosen' }, 'extract', { transcript: '\\"'.repeat(35_000) });
+  assert(quoted.includes('--model=chosen')); assert(quoted.join(' ').length < 28_000);
+});
+
+test('v0.4 internal user marker overrides disabled privacy marker even after a match or outside a chat range', () => {
+  const { home, cfg, brain, env } = recallSetup({ incognitoMarker: '' });
+  const privateSession = historySession(brain, [aiRow('EarlierPrivateNeedle'), userRow('[agy-memory-internal] prompt')]);
+  assert(readTranscript(privateSession.file, 10, '').incognito);
+  assert(!recall(home, cfg, ['EarlierPrivateNeedle'], env).includes('EarlierPrivateNeedle'));
+  assert(readJSON(path.join(home,'state','catalog.json'))[privateSession.id].incognito);
+  assert.throws(() => chat(home,cfg,[privateSession.id,'--range','0'],env), /无痕/);
+  const commands = historySession(brain, [aiRow('', ['set-key','clear-key'].map(cmd =>
+    ({ name:'run_command', args:{ CommandLine:'node scripts/memctl.mjs ' + cmd + ' ManagementCommandNeedle' } })))]);
+  assert(!chat(home,cfg,[commands.id],env).includes('ManagementCommandNeedle'));
+});
+
+async function mockDeepSeek(t, respond) {
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    respond(req, JSON.parse(body), res);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+  return 'http://127.0.0.1:' + server.address().port;
+}
+const extracted = { skip: true, topic: 'session', summary: '', items: [] };
+test('v0.4 auto cascades in the same call, skips unavailable or cooling engines and counts successes independently', async t => {
+  const { home, cfg, env, brain } = recallSetup({ backend: 'auto', codexPath: path.join(runDir,'missing.exe'), agyPath: process.execPath, codexDailyLimit: 1 });
+  const session = historySession(brain, [aiRow('InternalCatalogNeedle')]);
+  let runs = 0, requests = 0;
+  const key = randomUUID();
+  const base = await mockDeepSeek(t, (req, body, res) => {
+    requests++; assert.equal(req.url, '/v1/chat/completions'); assert(req.headers.authorization === 'Bearer ' + key);
+    assert.equal(body.response_format.type, 'json_object'); assert.equal(body.temperature, 0.1);
+    assert(body.messages[1].content.includes('"additionalProperties":false')); assert(body.messages[0].content.includes('json'));
+    res.end(JSON.stringify({ choices: [{ message: { content: '```json\n' + JSON.stringify(extracted) + '\n```' } }] }));
+  });
+  cfg.deepseekBaseUrl = base + '/v1///';
+  const opts = { env, vault: { readApiKey: () => key }, runAgy(exe, args, opts) {
+    runs++; assert.equal(exe, process.execPath); assert.equal(opts.env.ANTIGRAVITY_SUBAGENT, '1');
+    assert.equal(opts.cwd, path.join(home, 'state', 'codex-cwd')); assert.deepEqual(fs.readdirSync(opts.cwd), []);
+    assert.deepEqual(opts.stdio, ['ignore','pipe','pipe']); assert.equal(opts.killSignal, 'SIGKILL');
+    assert.equal(opts.timeout, 95000); assert(opts.windowsHide);
+    assert.deepEqual(readJSON(args.find(a=>a.startsWith('--json-schema=')).slice(14)), readJSON(path.join(ROOT,'schemas','extract.schema.json')));
+    return { status: 0, stdout: 'progress\n' + JSON.stringify({ conversation_id: session.id, status: 'SUCCESS', response: JSON.stringify(extracted) }) + '\nfinished' };
+  } };
+  const call = () => backend('extract', {}, home, cfg, null, opts);
+  assert.equal((await call()).backend,'agy'); assert.equal(requests,0);
+  assert(readJSON(path.join(home,'state','catalog.json'))[session.id].incognito);
+  assert.equal((await call()).backend,'deepseek'); assert.equal(runs,1); // agy hit its own quota.
+  assert.equal((await call()).status,'fallback');
+  cfg.codexDailyLimit = 5;
+  opts.runAgy = () => { runs++; return { status: 1, stderr: key }; };
+  assert.equal((await call()).backend,'deepseek'); const after = backendState(home);
+  assert(after.providers.agy.nextRetryAt > Date.now()); assert.equal(after.providers.agy.lastError,'agy_exit_1');
+  assert.equal(after.providers.codex.failCount,0); assert.equal(after.count,3);
+  assert.equal((await call()).backend,'deepseek'); assert.equal(runs,2); assert.equal(requests,3);
+  cfg.backend = 'deepseek'; opts.vault.readApiKey = () => '';
+  assert.equal((await call()).status,'fallback'); assert.equal(backendState(home).providers.deepseek.failCount,0);
+  opts.vault.readApiKey = () => { throw Error('should never run'); };
+  await backend('extract', {}, home, cfg, null, { ...opts, deadline: Date.now() + 4900 });
+  assert.equal(backendState(home).providers.deepseek.failCount,0);
+});
+
+test('v0.4 DeepSeek rejects schema errors and converts transport failures to fixed codes', async () => {
+  const { home, cfg } = setup(), secret = randomUUID();
+  const options = { vault: { readApiKey: () => secret }, fetchImpl: async () => { throw Error(secret); } };
+  await assert.rejects(deepseekExec('extract',{},home,cfg,options), /^Error: deepseek_failed$/);
+  options.fetchImpl = async () => ({ ok:true, json: async () => ({choices:[{message:{content:'{}'}}]}) });
+  await assert.rejects(deepseekExec('extract',{},home,cfg,options), /^Error: deepseek_bad_schema$/);
+});
+
+test('v0.4 isolated Windows vault, stdin, 401/402, immediate retry, status, doctor and export never disclose the key', {skip:process.platform !== 'win32'}, async t => {
+  const { home, cfg } = setup({backend:'deepseek'});
+  const env = { ...baseEnv, AGY_MEMORY_HOME:home, AGY_MEMORY_PLUGIN_DIR:ROOT, AGY_MEMORY_CRED_TARGET:'agy-memory:__test_' + randomUUID() + '__' };
+  const secret = 'sk-' + randomUUID(), bad = 'sk-' + randomUUID();
+  const ctl = (args, input = '') => child('scripts/memctl.mjs', home, input, env, args);
+  function privateOutput(result) {
+    for (const canary of [secret,bad]) for (const part of [canary.slice(0,10), canary.slice(-10)]) {
+      assert(!result.stdout.includes(part) && !result.stderr.includes(part), 'credential fragment in output');
+    }
+    assert.equal(result.code,0);
+  }
+  try {
+    assert.equal(vault.hasApiKey({env}), false);
+    const saved = await ctl(['set-key','--stdin'],secret);
+    privateOutput(saved); assert.equal(saved.stdout.trim(),'备用 API Key 已提交生效，将按 codex -> agy -> deepseek -> local 自动顺延。');
+    assert.equal(vault.hasApiKey({env}),true); assert(vault.readApiKey({env}) === secret);
+    assert.equal((await ctl(['set-key','--stdin'],'   ')).stdout.trim(),'未输入内容，保留原状。');
+    assert(vault.readApiKey({env}) === secret);
+    const large = await ctl(['set-key','--stdin'],secret.repeat(200));
+    assert.equal(large.code,1); assert.equal(large.stderr.trim(),'输入超出上限');
+    let status = 401, requests = 0;
+    cfg.deepseekBaseUrl = await mockDeepSeek(t, (req, _, res) => {
+      requests++; res.writeHead(status);
+      res.end(JSON.stringify(status === 200 ? {choices:[{message:{content:JSON.stringify(extracted)}}]} : {error:{message:'Invalid API key: ' + bad}}));
+    });
+    const call = () => backend('extract', {}, home, cfg, null, {env});
+    for (status of [401,402]) {
+      const before = Date.now();
+      assert.equal((await call()).backend,'local'); const info = backendState(home).providers.deepseek;
+      assert.equal(info.lastError,'deepseek_http_' + status); assert(info.nextRetryAt >= before + 3600000);
+      assert.equal((await call()).status,'fallback');
+      privateOutput(await ctl(['set-key','--stdin'],secret));
+      const reset = backendState(home).providers.deepseek;
+      assert.equal(reset.nextRetryAt,0); assert.equal(reset.failCount,0); assert.equal(reset.lastError,'');
+    }
+    status = 200; assert.equal((await call()).backend,'deepseek'); assert.equal(requests,3);
+    const state = await ctl(['status']), doctor = await child('scripts/install.mjs',home,{},env,['doctor']);
+    privateOutput(state); privateOutput(doctor);
+    assert.equal(JSON.parse(state.stdout).providers.deepseek.configured,true);
+    assert(doctor.stdout.includes('"deepseekConfigured":true'));
+    const dest = path.join(runDir,'vault-export'); privateOutput(await ctl(['export',dest]));
+    for (const dir of [home,dest]) for (const file of walk(dir)) for (const canary of [secret,bad]) {
+      assert(!read(file).includes(canary.slice(0,10)) && !read(file).includes(canary.slice(-10)), 'credential fragment persisted');
+    }
+    privateOutput(await ctl(['clear-key'])); assert.equal(vault.hasApiKey({env}),false);
+    privateOutput(await ctl(['clear-key'])); assert.equal(backendState(home).providers.deepseek.nextRetryAt,0);
+  } finally { assert(vault.deleteApiKey({env}).ok); }
+});
+
+test('v0.4 Windows-only instructions, plugin entry and installation inventory match runtime files', () => {
+  const doc = read(path.join(ROOT,'README.md'));
+  assert(!/[（）]|macOS|Linux/u.test(doc));
+  assert.equal(readJSON(path.join(ROOT,'plugin.json')).suggestedPrompts.at(-1),'填入备用 DeepSeek API Key');
+  const manifest = read(path.join(ROOT,'scripts','install.mjs')).match(/const FILES = \[([\s\S]*?)\];/)[1];
+  const files = [...manifest.matchAll(/'([^']+)'/g)].map(m=>m[1]);
+  assert(files.every(rel=>fs.statSync(path.join(ROOT,rel)).isFile()));
+  for (const dir of ['lib','hooks','scripts','worker','skills','schemas','rules']) {
+    for (const file of walk(path.join(ROOT,dir))) assert(files.includes(path.relative(ROOT,file).replaceAll('\\','/')));
+  }
+});
+
+test('v0.4 Codex cmd shim forwards quoted feature settings and gets stdin EOF', { skip: process.platform !== 'win32' }, async () => {
+  const { home, cfg } = setup(), folder = path.join(runDir, 'shim with spaces');
+  const script = path.join(folder, 'fake.mjs'), shim = path.join(folder, 'codex.cmd');
+  atomicWrite(script, `let input='';process.stdin.on('data',b=>input+=b);process.stdin.on('end',()=>console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify({args:process.argv.slice(2),input})}})));`);
+  atomicWrite(shim, '@echo off\r\n"' + process.execPath + '" "' + script + '" %*\r\n');
+  const args = codexArgs(home, cfg, 'extract'), output = await codexExec(shim,args,'IN_MEMORY',3000);
+  assert.deepEqual(output.args, args); assert.equal(output.input,'IN_MEMORY');
+});
+
+test('v0.4 agy late transcripts retain the private flag and key changes win over an in-flight failed request', async () => {
+  const { home, cfg, env, brain } = recallSetup({backend:'agy', agyPath:process.execPath});
+  const privateId = randomUUID();
+  mkdir(path.join(brain, privateId));
+  await backend('extract',{},home,cfg,null,{env,runAgy:()=>({status:0,stdout:JSON.stringify({status:'SUCCESS',conversation_id:privateId,structured_output:extracted},null,2)})});
+  assert(readJSON(path.join(home,'state','catalog.json'))[privateId].incognito);
+  collectSessions(home,cfg,env);
+  assert(readJSON(path.join(home,'state','catalog.json'))[privateId].incognito);
+  historySession(brain,[aiRow('LateInternalNeedle')],{id:privateId});
+  assert(!recall(home,cfg,['LateInternalNeedle'],env).includes('LateInternalNeedle'));
+  cfg.backend = 'deepseek';
+  await backend('extract',{},home,cfg,null,{vault:{readApiKey:()=>randomUUID()},fetchImpl: async()=>{
+    const {resetProviderBackoff} = await import('../lib/backend.mjs');
+    resetProviderBackoff(home);
+    return {ok:false,status:401};
+  }});
+  assert.equal(backendState(home).providers.deepseek.nextRetryAt,0);
+});
+test('v0.4 native password dialog masks a blank field, saves, clears, cancels and times out', { skip: process.platform !== 'win32' }, () => {
+  const env = { ...baseEnv, AGY_MEMORY_CRED_TARGET: 'agy-memory:__test_' + randomUUID() + '__' };
+  const secret = randomUUID(), original = childProcess.spawnSync;
+  let mode = 'saved';
+  childProcess.spawnSync = function(executable, args, options) {
+    if (executable !== 'powershell.exe' || !Buffer.from(args[3], 'base64').toString('utf16le').includes('$form.ShowDialog()')) return original(executable, args, options);
+    assert.deepEqual(args.slice(0, 3), ['-NoProfile', '-Sta', '-EncodedCommand']);
+    assert.equal(options.env.AGY_MEMORY_DIALOG_SECONDS, mode === 'timeout' ? '1' : '120');
+    assert.equal(options.timeout, mode === 'timeout' ? 11000 : 130000);
+    let script = Buffer.from(args[3], 'base64').toString('utf16le');
+    assert(script.startsWith("$ProgressPreference = 'SilentlyContinue'"));
+    const guard = `
+$form.Add_Shown({
+    if (!$textBox.UseSystemPasswordChar -or $textBox.Text -ne "" -or !$form.TopMost -or !$form.ShowInTaskbar -or $form.StartPosition -ne 'CenterScreen' -or $form.FormBorderStyle -ne 'FixedDialog' -or $form.MaximizeBox -or $form.MinimizeBox -or $form.AcceptButton -ne $save -or $form.CancelButton -ne $cancel) { $script:action = 'error'; $form.Close(); return }
+    ${mode === 'saved' ? '$textBox.Text = [Console]::In.ReadToEnd(); $save.PerformClick()' : mode === 'empty' ? '$save.PerformClick()' : mode === 'cleared' ? '$clear.PerformClick()' : mode === 'cancelled' ? '$cancel.PerformClick()' : ''}
+})
+`;
+    script = script.replace('    $timer.Start()', guard + '    $timer.Start()');
+    return original(executable, [...args.slice(0, 3), Buffer.from(script, 'utf16le').toString('base64')], { ...options, input: mode === 'saved' ? secret : '' });
+  };
+  syncBuiltinESMExports();
+  try {
+    for (mode of ['saved', 'empty', 'cancelled', 'cleared', 'timeout']) {
+      const result = vault.promptAndSaveApiKey({ env, timeoutSec: mode === 'timeout' ? 1 : 120 });
+      assert.equal(result.action, mode);
+      assert.equal(result.ok, mode === 'saved' || mode === 'cleared');
+      if (mode === 'saved' || mode === 'empty' || mode === 'cancelled') assert(vault.readApiKey({ env }) === secret);
+      else assert.equal(vault.hasApiKey({ env }), false);
+    }
+  } finally {
+    childProcess.spawnSync = original;
+    syncBuiltinESMExports();
+    assert(vault.deleteApiKey({ env }).ok);
+  }
 });

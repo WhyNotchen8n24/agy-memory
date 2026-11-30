@@ -8,7 +8,7 @@ import { memHome, init, workspace, decodePath, registerWorkspace, excluded } fro
 import { read, readJSON, writeJSON, unlink, acquireLock, releaseLock, log } from '../lib/io.mjs';
 import { readTranscript, outboundTranscript } from '../lib/transcript.mjs';
 import { preference } from '../lib/heuristics.mjs';
-import { backend } from '../lib/backend.mjs';
+import { backend, updateBackendState } from '../lib/backend.mjs';
 import { safeText, isSensitive, forgotten, minimize } from '../lib/redact.mjs';
 import { initializeMemory, emptySummary, forgetWords, pin, commit, cleanMarkdown,
   listRollouts, writeRollout, validateConsolidation, writeMemory } from '../lib/store.mjs';
@@ -60,6 +60,11 @@ export async function runWorker({ home = memHome(), force = false } = {}) {
   const token = acquireLock(lock);
   if (!token) return false;
   const started = Date.now(), deadline = started + 12 * 60_000;
+  function runBackend(kind, input, transcript) {
+    const remainSec = Math.max(5, (deadline - Date.now()) / 1000);
+    return backend(kind, input, home, { ...cfg, codexTimeoutSec: Math.min(cfg.codexTimeoutSec, remainSec),
+      agyTimeoutSec: Math.min(cfg.agyTimeoutSec, remainSec), deepseekTimeoutSec: Math.min(cfg.deepseekTimeoutSec, remainSec) }, transcript, { deadline });
+  }
   try {
     try { os.setPriority(0, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch {}
     initializeMemory(home, cfg);
@@ -97,8 +102,7 @@ export async function runWorker({ home = memHome(), force = false } = {}) {
           remaining = true; nextDue = Math.min(nextDue, due); continue;
         }
         try {
-          const result = await backend('extract', { slug: conv.slug, transcript: outboundTranscript(transcript), forget: words }, home,
-            { ...cfg, codexTimeoutSec: Math.min(cfg.codexTimeoutSec, Math.max(1, (deadline - Date.now()) / 1000)) }, transcript);
+          const result = await runBackend('extract', { slug: conv.slug, transcript: outboundTranscript(transcript), forget: words }, transcript);
           if (fs.existsSync(path.join(state, 'paused'))) return true;
           if (readTranscript(decodePath(conv.transcriptPath), -1, cfg.incognitoMarker).incognito) {
             conv.incognito = true; syncCatalog(home, { [id]: catalogEntry(conv) });
@@ -165,13 +169,13 @@ export async function runWorker({ home = memHome(), force = false } = {}) {
                 slug: r.slug || 'global', topic: r.topic || 'session', summary: safeText(r.summary, words, 120),
                 items: r.items.filter(item => safeText(item.text, words) === item.text) }))
             };
-            const result = await backend('consolidate', input, home, { ...cfg, codexTimeoutSec: Math.min(cfg.codexTimeoutSec, Math.max(1, (deadline - Date.now()) / 1000)) });
+            const result = await runBackend('consolidate', input);
             if (fs.existsSync(path.join(state, 'paused'))) return true;
             if (!validateConsolidation(result.value, input, home, cfg, words)) throw new Error('merge_invalid');
             writeMemory(home, 'memory_summary.md', limitSummary(result.value.summaryMarkdown, cfg.summaryMaxChars));
             commit(home, `consolidate: ${pending.length} rollouts`);
             for (const roll of pending) { roll.consolidated = true; writeRollout(roll); }
-            writeJSON(infoFile, { ...readJSON(infoFile), lastConsolidateTs: Date.now() });
+            updateBackendState(home, state => { state.lastConsolidateTs = Date.now(); });
             log(home, 'consolidated');
           } catch {
             for (const roll of pending) { roll.retryCount++; roll.failed = roll.retryCount >= cfg.maxRetryCount; writeRollout(roll); }

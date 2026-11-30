@@ -2,10 +2,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { ROOT, memHome, init, normalize } from '../lib/paths.mjs';
-import { mkdir, readJSON, atomicWrite } from '../lib/io.mjs';
+import { ROOT, memHome, init, normalize, normalizedConfig } from '../lib/paths.mjs';
+import { mkdir, readJSON, writeJSON, atomicWrite } from '../lib/io.mjs';
 import { initializeMemory } from '../lib/store.mjs';
-import { findCodex } from '../lib/backend.mjs';
+import { readiness } from '../lib/backend.mjs';
 
 const FILES = [
   'plugin.json', 'hooks.json', 'LICENSE', 'README.md',
@@ -15,7 +15,7 @@ const FILES = [
   'worker/worker.mjs', 'scripts/memctl.mjs', 'scripts/bench-hooks.mjs', 'scripts/install.mjs',
   'lib/backend.mjs', 'lib/compose.mjs', 'lib/heuristics.mjs', 'lib/hook-util.mjs',
   'lib/io.mjs', 'lib/paths.mjs', 'lib/redact.mjs', 'lib/sensitive-words.mjs',
-  'lib/store.mjs', 'lib/summary.mjs', 'lib/transcript.mjs', 'lib/recall.mjs'
+  'lib/store.mjs', 'lib/summary.mjs', 'lib/transcript.mjs', 'lib/recall.mjs', 'lib/vault.mjs'
 ];
 
 function pluginDir(env = process.env) {
@@ -31,13 +31,12 @@ function doctor(target, home) {
   const gitOk = spawnSync('git', ['--version'], { windowsHide: true, timeout: 5000 }).status === 0;
   const cfg = init(home);
   initializeMemory(home, cfg);
-  const codexBin = findCodex(cfg);
 
   console.log(`[${nodeOk ? 'OK' : 'FAIL'}] Node.js: ${process.version} (要求 >= 20)`);
   console.log(`[${filesOk && manifestOk ? 'OK' : 'FAIL'}] 插件安装目录: ${target}`);
   console.log(`[OK] 记忆数据目录: ${home}`);
   console.log(`[${gitOk ? 'OK' : 'WARN'}] Git: ${gitOk ? '可用（支持完整版本历史与回滚）' : '未检测到（自动使用 .bak 备份兜底）'}`);
-  console.log(`[${codexBin ? 'OK' : 'WARN'}] Codex CLI: ${codexBin || '未检测到（将自动使用纯本地规则模式 local）'}`);
+  console.log(JSON.stringify(readiness(cfg)));
   console.log('提示: Antigravity 会自动发现并启用 ~/.gemini/config/plugins/agy-memory，新开对话窗口即可生效。');
   console.log('管理入口: 在 Antigravity 对话中打开 [AGY Memory](customization://agy-memory) 可查看状态、开关或卸载。');
   if (!nodeOk || !filesOk || !manifestOk) process.exitCode = 1;
@@ -53,6 +52,7 @@ function copyData(source, dest, root = true) {
     if (root && entry.name === 'trash') continue;
     const from = path.join(source, entry.name), to = path.join(dest, entry.name);
     if (entry.isDirectory()) copyData(from, to, false);
+    else if (root && entry.isFile() && entry.name === 'config.json') writeJSON(to, normalizedConfig(readJSON(from)));
     else if (entry.isFile()) fs.copyFileSync(from, to);
     else throw new Error('数据目录包含链接，请先手动迁移该文件');
   }
