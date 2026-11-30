@@ -15,9 +15,13 @@ import { backend, codexArgs, codexExec, matchesSchema } from '../lib/backend.mjs
 import { initializeMemory, emptySummary, validateConsolidation, version, listRollouts, writeRollout, commit, writeMemory, gitAvailable } from '../lib/store.mjs';
 import { sections, insertRecentRoute } from '../lib/summary.mjs';
 import { runWorker } from '../worker/worker.mjs';
+import { collectSessions, updateCatalog, streamLines, recall, chat } from '../lib/recall.mjs';
+import { pathToFileURL } from 'node:url';
 
 mkdir(path.join(ROOT, '.runtime'));
 const runDir = fs.mkdtempSync(path.join(ROOT, '.runtime', 'tests-'));
+process.env.AGY_MEMORY_BRAIN_DIRS = path.join(runDir, 'empty-brain');
+mkdir(process.env.AGY_MEMORY_BRAIN_DIRS);
 const baseEnv = { ...process.env, ANTIGRAVITY_SUBAGENT: '', ANTIGRAVITY_PARENT_CONVERSATION_ID: '' };
 function setup(extra = {}) {
   const home = fs.mkdtempSync(path.join(runDir, 'home-'));
@@ -813,7 +817,7 @@ test('installer copies all v0.2 files to isolated directories and manifest uses 
   for (const dir of ['lib', 'hooks', 'worker', 'scripts', 'schemas', 'rules', 'skills']) {
     for (const source of walk(path.join(ROOT, dir))) assert.equal(read(path.join(target, path.relative(ROOT, source))), read(source));
   }
-  assert.equal(readJSON(path.join(target, 'plugin.json')).version, '0.2.0');
+  assert.equal(readJSON(path.join(target, 'plugin.json')).version, '0.3.0');
   // https://antigravity.google/schemas/v1/plugin.json (checked 2026-11-29).
   const allowed = ['$schema','name','displayName','display_name','description','version','disabled','logo','suggestedPrompts','suggested_prompts','skills','author','homepage','repository','license','keywords','extensions','source','sourcePath','source_path'];
   assert(Object.keys(readJSON(path.join(target, 'plugin.json'))).every(key => allowed.includes(key)));
@@ -889,4 +893,367 @@ test('topic filenames sanitize sensitive and forgotten text and append step indi
   assert.equal(names.filter(n => /-useful-topic(?:-\d+)?\.md$/.test(n)).length, 2);
   assert(names.some(n => /-useful-topic-\d+\.md$/.test(n)));
   assert(!names.some(n => /blocked|salary/i.test(n)));
+});
+
+let historyId = 0;
+function historySession(brain, rows, { id: convId = (++historyId).toString(16).padStart(8, '0') + '-1234-abcd-1234-123456789abc', full, ws = '', ts = Date.now() } = {}) {
+  const dir = path.join(brain, convId, '.system_generated', 'logs'), file = path.join(dir, 'transcript.jsonl');
+  const header = ws ? [{ type: 'SYSTEM_MESSAGE', content: `Command Working Directory: ${ws}` }] : [];
+  atomicWrite(file, [...header, ...rows].map(r => typeof r === 'string' ? r : JSON.stringify(r)).join('\n') + '\n');
+  if (full) atomicWrite(path.join(dir, 'transcript_full.jsonl'), [...header, ...full].map(r => JSON.stringify(r)).join('\n') + '\n');
+  for (const f of [file, ...(full ? [path.join(dir, 'transcript_full.jsonl')] : [])]) fs.utimesSync(f, ts / 1000, ts / 1000);
+  return { id: convId, file, fullFile: path.join(dir, 'transcript_full.jsonl') };
+}
+function recallSetup(extra = {}) {
+  const data = setup(extra), brain = fs.mkdtempSync(path.join(runDir, 'brain-'));
+  return { ...data, brain, env: { ...baseEnv, AGY_MEMORY_BRAIN_DIRS: brain } };
+}
+const userRow = content => ({ type: 'USER_INPUT', content });
+const aiRow = (content, tool_calls = []) => ({ type: 'PLANNER_RESPONSE', content, tool_calls });
+const recallCLI = (home, env, ...args) => child('scripts/memctl.mjs', home, {}, env, args);
+
+test('v0.3 full transcript discovery extracts visible code, all editing tools and commands without noise', async () => {
+  const { home, cfg, brain, env } = recallSetup();
+  const rows = [userRow('<USER_REQUEST>查找 ArchiveNeedle 实现</USER_REQUEST><SYSTEM_REMINDER>WRAPPER_NOISE</SYSTEM_REMINDER>'),
+    { type: 'GENERIC', content: 'GENERIC_NOISE' }, { type: 'SYSTEM_MESSAGE', content: 'SYSTEM_NOISE' },
+    aiRow('<thinking>THINKING_NOISE</thinking>ArchiveNeedle 正文\n```js\nfunction visibleCode() {}\n```', [
+      { name: 'write_file', args: JSON.stringify(JSON.stringify({ Path: String.raw`D:\repo\full.mjs`, Content: 'function ArchiveNeedleFull() {\n  return 42;\n}' })) },
+      { name: 'edit_file', args: { path: 'D:/repo/edit.mjs', target: 'ArchiveNeedle old', replacement: 'ArchiveNeedle replacement' } },
+      { name: 'mcp_agy-dart_fast_apply_edits', args: { edits: [{path:'D:/repo/new.mjs', create:'ArchiveNeedle create'}, {path:'D:/repo/patch.mjs', hunks:[{replacement:'ArchiveNeedle hunk'}]}] } },
+      { function: { name: 'run_command', arguments: JSON.stringify({ CommandLine: JSON.stringify('node ArchiveNeedle-check.mjs') }) } },
+      { name: 'mcp_agy-dart_run_checks', args: { commands: [{ command: 'node ArchiveNeedle-extra.mjs' }] } },
+      { name: 'read_file', args: { path: 'READ_NOISE', content: 'READ_NOISE' } }
+    ]), aiRow('[agy-memory] INJECT_NOISE')];
+  const session = historySession(brain, [aiRow('TRUNCATED_ONLY', [{name:'write_file',args:{content:'cut'}}])], { full: rows, ws: ROOT });
+  const collected = collectSessions(home, cfg, env);
+  assert.equal(decodePath(collected[0].transcriptPath), session.fullFile);
+  const result = await recallCLI(home, env, 'recall', '--code', 'ArchiveNeedle');
+  assert.equal(result.code, 0, result.stderr); assert(result.stdout.includes('ArchiveNeedleFull'));
+  const output = chat(home, cfg, [session.id.slice(0, 8)], env);
+  for (const token of ['visibleCode','ArchiveNeedleFull','ArchiveNeedle old','ArchiveNeedle replacement','ArchiveNeedle create','ArchiveNeedle hunk','ArchiveNeedle-check','ArchiveNeedle-extra','写入文件','修改文件','创建文件','执行命令']) assert(output.includes(token), token);
+  for (const token of ['WRAPPER_NOISE','GENERIC_NOISE','SYSTEM_NOISE','THINKING_NOISE','READ_NOISE','INJECT_NOISE','TRUNCATED_ONLY']) assert(!output.includes(token), token);
+  assert(output.includes('  return 42;'));
+  const onlyUser = historySession(brain, [userRow('ONLY_USER_SEARCH')]);
+  assert.equal(recall(home, cfg, ['ONLY_USER_SEARCH', '--code'], env), '未在本地历史对话中找到匹配内容。');
+  assert(onlyUser.id);
+});
+
+test('v0.3 cross-turn tokens, full versus partial matches, workspace scoring and current-session exclusion', async () => {
+  const { home, cfg, brain, env } = recallSetup();
+  const other = historySession(brain, [userRow('alpha'), aiRow('beta answer')], { ws: 'D:/OtherWorkspace', ts: Date.now() + 1000 });
+  const current = historySession(brain, [userRow('alpha'), aiRow('beta answer')], { ws: ROOT, ts: Date.now() });
+  historySession(brain, [userRow('alpha partial')], { ws: ROOT, ts: Date.now() + 2000 });
+  const text = recall(home, cfg, ['alpha', '--workspace', ROOT, 'beta', '--limit', '2'], env);
+  assert(text.indexOf(current.id.slice(0,8)) < text.indexOf(other.id.slice(0,8)));
+  assert(!text.includes('partial')); assert(!text.includes('部分关键词'));
+  assert(recall(home, cfg, ['alpha', 'missing-token'], env).includes('部分关键词命中'));
+  assert(!recall(home, cfg, ['alpha','beta','--exclude', current.id], env).includes(current.id.slice(0,8)));
+  assert(!recall(home, cfg, ['alpha','beta'], { ...env, ANTIGRAVITY_CONVERSATION_ID: other.id }).includes(other.id.slice(0,8)));
+});
+
+test('v0.3 chat short-prefix chooses newest, ranges by raw step, exports full clean Markdown and supports busy worker', async () => {
+  const { home, cfg, brain, env } = recallSetup();
+  historySession(brain, [userRow('older prefix')], { id:'aabbccdd-1111-1111-1111-111111111111', ts: Date.now()-1000 });
+  const session = historySession(brain, [userRow('first step'), {type:'GENERIC',content:'noise'}, aiRow('third step', [{name:'write_file',args:{Path:'D:/repo/code.mjs',Content:'function rangeCode() {\n  return true;\n}'}}])],
+    { id:'aabbccdd-2222-2222-2222-222222222222' });
+  hold(home);
+  const result = await recallCLI(home, env, 'chat', 'AABBCCDD', '--range', '2');
+  assert.equal(result.code, 0, result.stderr); assert(result.stdout.includes(session.id)); assert(result.stdout.includes('rangeCode'));
+  assert(!result.stdout.includes('first step')); assert(!result.stdout.includes('older prefix'));
+  assert.equal((await recallCLI(home, env, 'recall', 'rangeCode')).code, 0);
+  const out = path.join(runDir, 'exports', 'history.md');
+  assert.equal((await recallCLI(home, env, 'chat', session.id, '--out', out)).code, 0);
+  assert(read(out).includes('first step') && read(out).includes('rangeCode'));
+  assert(read(out).includes('```\nfunction rangeCode()'));
+  for (const args of [[session.id,'--range','4-2'],[session.id,'--range','bad'],[session.id,'--range','2x'],[session.id,'--unknown']]) assert.throws(() => chat(home, cfg, args, env), /[\u4e00-\u9fff]/);
+  assert.throws(() => recall(home, cfg, ['--limit','11','x'], env), /条数/);
+  assert.throws(() => recall(home, cfg, [], env), /请提供要回溯的关键词/);
+  assert.throws(() => chat(home, cfg, ['ffffffff'], env), /未找到对应的历史会话/);
+  assert.throws(() => chat(home, cfg, [session.id, '--out', path.join(home,'bad.md')], env), /记忆数据目录之外/);
+});
+
+test('v0.3 later nomem invalidates all earlier matches and ranges, persists a permanent incognito bit, and reads cached private files zero times', () => {
+  const { home, cfg, brain, env } = recallSetup();
+  const session = historySession(brain, [aiRow('```\nfunction hiddenEarlierCode() {}\n```'), userRow('最后决定 #nomem')]);
+  assert.equal(recall(home, cfg, ['hiddenEarlierCode'], env), '未在本地历史对话中找到匹配内容。');
+  assert.equal(readJSON(path.join(home,'state','catalog.json'))[session.id].incognito, true);
+  updateCatalog(home, { [session.id]: { transcriptPath:encodePath(session.file), slug:'', ts:Date.now()+100, size:1, incognito:false } });
+  assert.equal(readJSON(path.join(home,'state','catalog.json'))[session.id].incognito, true);
+  const original = fs.readSync;
+  let reads = 0;
+  fs.readSync = function(...args) { reads++; return original.apply(this,args); };
+  try { assert.throws(() => chat(home, cfg, [session.id,'--range','0'], env), /无痕/); } finally { fs.readSync = original; }
+  assert.equal(reads, 0);
+  const fresh = historySession(brain, [userRow('RangeHiddenCode'), userRow('后置 #nomem')]);
+  const out = path.join(runDir,'private-export.md');
+  assert.throws(() => chat(home, cfg, [fresh.id,'--range','0','--out',out], env), /无痕/); assert(!fs.existsSync(out));
+});
+
+test('v0.3 recall/chat remove private and forgotten blocks, redact secrets, preserve indentation and working-drive paths, and persist metadata only', async () => {
+  const { home, cfg, brain, env } = recallSetup();
+  const key = 'sk-'+'A'.repeat(24), phone = '13800138000', secret = 'unique-pass-999';
+  const raw = `function PublicNeedle() {\n  const key = "${key}";\n  const password = "${secret}";\n  const phone = "${phone}";\n  const home = "C:/Users/HiddenUser/project";\n  const work = "D:/repo/src/index.js";\n  <private>私密实现999</private>[nomem]内部口令888[/nomem]\n}`;
+  const session = historySession(brain, [userRow('这是一条独特原话不得存入数据目录'), aiRow('', [{name:'write_file',args:{Path:'D:/repo/public.mjs',Content:raw}}]),
+    aiRow('含糖尿病的 SensitiveNeedle 不应回溯'), aiRow('将被遗忘的 ForgetNeedle 内容')], { ws:'C:/Users/HiddenUser/ProjectSafe' });
+  let output = chat(home, cfg, [session.id], env);
+  for (const token of ['PublicNeedle','[REDACTED:KEY]','[REDACTED:PHONE]','[REDACTED:SECRET]','<HOME>','D:/repo/src/index.js','  const work']) assert(output.includes(token), token);
+  for (const token of [key,phone,secret,'HiddenUser','私密实现999','内部口令888','SensitiveNeedle']) assert(!output.includes(token), token);
+  for (const token of ['私密实现999','内部口令888','SensitiveNeedle']) assert.equal(recall(home,cfg,[token],env), '未在本地历史对话中找到匹配内容。');
+  assert(recall(home,cfg,['PublicNeedle','--code'],env).includes('PublicNeedle'));
+  assert.equal((await cli(home,'forget','ForgetNeedle')).code, 0);
+  assert.equal(recall(home,cfg,['ForgetNeedle'],env), '该关键词已被标记为遗忘，不返回历史记录。');
+  output = chat(home,cfg,[session.id],env); assert(!output.includes('ForgetNeedle'));
+  const out = path.join(runDir,'clean-export.md'); chat(home,cfg,[session.id,'--out',out],env);
+  assert(!read(out).includes('私密实现999')); assert(!read(out).includes('ForgetNeedle'));
+  for (const file of walk(home)) {
+    const content = fs.readFileSync(file,'utf8');
+    for (const token of [raw,key,phone,secret,'HiddenUser','这是一条独特原话不得存入数据目录',session.file,brain,ROOT,os.homedir()]) assert(!content.includes(token), 'metadata privacy leak');
+  }
+});
+
+test('v0.3 multi-client discovery sniffs and caches legacy workspaces, applies exclusions, and supplements slugs from rollouts', () => {
+  const {home,cfg,brain,env} = recallSetup({ excludeWorkspaces:['D:/ExcludedWorkspace'] });
+  const second = fs.mkdtempSync(path.join(runDir,'cli-brain-'));
+  env.AGY_MEMORY_BRAIN_DIRS = [brain,second].join(path.delimiter);
+  const first = historySession(brain,[userRow('LegacyNeedle first')],{ws:ROOT});
+  const other = historySession(second,[userRow('LegacyNeedle second')],{ws:'D:/AnotherWorkspace'});
+  const hidden = historySession(second,[userRow('LegacyNeedle excluded')],{ws:'D:/ExcludedWorkspace/sub'});
+  let sessions = collectSessions(home,cfg,env);
+  assert.equal(sessions.length,2); assert(sessions.every(s=>s.slug));
+  assert.equal(sessions.find(s=>s.id===first.id).slug,workspace(ROOT).slug);
+  assert(!readJSON(path.join(home,'state','catalog.json'))[hidden.id]);
+  const original = fs.readSync; let headReads=0;
+  fs.readSync = function(fd,buffer,...args) { if(buffer.length===16384) headReads++; return original.call(this,fd,buffer,...args); };
+  try { collectSessions(home,cfg,{...env,AGY_MEMORY_BRAIN_DIRS:brain}); } finally { fs.readSync=original; }
+  assert.equal(headReads,0);
+  const bare = historySession(brain,[userRow('BareNeedle')]);
+  seedRollout(home,{conversationId:bare.id,slug:workspace(ROOT).slug,consolidated:true});
+  sessions=collectSessions(home,cfg,env); assert.equal(sessions.find(s=>s.id===bare.id).slug,workspace(ROOT).slug);
+  assert(recall(home,cfg,['LegacyNeedle'],env).includes(other.id.slice(0,8)));
+  assert.equal(collectSessions(setup().home,cfg,{...env,AGY_MEMORY_BRAIN_DIRS:''}).length,0);
+});
+
+test('v0.3 worker catalogs consumed events, later privacy markers, and workspace ownership before 60-day pruning', async () => {
+  const {home,cfg} = setup(); hold(home);
+  const file = transcript([userRow('OldOwnershipNeedle')]);
+  await queue(home,file); unlink(path.join(home,'state','worker.lock'));
+  await runWorker({home,force:true});
+  assert(readJSON(path.join(home,'state','catalog.json'))[id]);
+  const convs=readJSON(path.join(home,'state','convs.json'));
+  convs[id].lastStopTs=Date.now()-61*86400_000; writeJSON(path.join(home,'state','convs.json'),convs);
+  await runWorker({home,force:true});
+  assert(!readJSON(path.join(home,'state','convs.json'))[id]);
+  const catalog=readJSON(path.join(home,'state','catalog.json'));
+  assert.equal(catalog[id].slug,workspace(ROOT).slug); assert.equal(decodePath(catalog[id].transcriptPath),file);
+  assert(recall(home,cfg,['OldOwnershipNeedle'],baseEnv).includes(id.slice(0,8)));
+  fs.appendFileSync(file,JSON.stringify(userRow('后补 #nomem'))+'\n');
+  hold(home); await queue(home,file); unlink(path.join(home,'state','worker.lock'));
+  await runWorker({home,force:true});
+  assert.equal(readJSON(path.join(home,'state','catalog.json'))[id].incognito,true);
+});
+
+test('v0.3 UTF-8 boundary decoding, giant noise rejection, raw line numbers and 60KB code limits', () => {
+  const {home,cfg,brain,env}=recallSetup();
+  const prefix='{"type":"USER_INPUT","content":"';
+  const crossing=prefix+'x'.repeat(65535-Buffer.byteLength(prefix))+'中文边界命中"}';
+  const session=historySession(brain,[crossing,{type:'GENERIC',content:'z'.repeat(2_500_000)},aiRow('',[{name:'write_file',args:{Path:'D:/repo/huge.mjs',Content:'LongCodeNeedle\n'+'x'.repeat(65_000)+'TAIL_MUST_TRUNCATE'}}])]);
+  const lines=[]; streamLines(session.file,(line,index)=>lines.push({line,index}));
+  assert.deepEqual(lines.map(l=>l.index),[0,2]); assert(lines[0].line.includes('中文边界命中')); assert(!lines[0].line.includes('\uFFFD'));
+  assert(recall(home,cfg,['中文边界命中'],env).includes('中文边界命中'));
+  const output=chat(home,cfg,[session.id,'--range','2'],env); assert(output.length<=10000); assert(output.includes('内容较长已截断'));
+  const out=path.join(runDir,'huge-export.md'); chat(home,cfg,[session.id,'--out',out],env);
+  assert(read(out).includes('单文件过长已截断')); assert(!read(out).includes('TAIL_MUST_TRUNCATE'));
+  const bom=path.join(runDir,'stream-bom.jsonl'); atomicWrite(bom,'\uFEFFfirst\r\nsecond');
+  const seen=[];streamLines(bom,(line,i)=>seen.push([line,i]));assert.deepEqual(seen,[['first',0],['second',1]]);
+});
+
+test('v0.3 scanner skips a 64MB irrelevant line within a 32MB heap', async () => {
+  const file=path.join(runDir,'giant-noise.jsonl'); atomicWrite(file,'{"type":"GENERIC","content":"');
+  const chunk='x'.repeat(1024*1024);
+  for(let i=0;i<64;i++) fs.appendFileSync(file,chunk);
+  fs.appendFileSync(file,'"}\n'+JSON.stringify(userRow('after giant line'))+'\n');
+  const script=path.join(runDir,'small-heap.mjs');
+  atomicWrite(script,`const {streamLines}=await import(${JSON.stringify(pathToFileURL(path.join(ROOT,'lib','recall.mjs')).href)});let count=0;streamLines(process.argv[2],(line,i)=>{if(i!==1)throw Error('wrong step');count++;});console.log(count);`);
+  const result=spawnSync(process.execPath,['--max-old-space-size=32',script,file],{env:baseEnv,encoding:'utf8',windowsHide:true,timeout:10000});
+  assert.equal(result.status,0,result.stderr);assert.equal(result.stdout.trim(),'1');
+});
+
+test('v0.3 catalog prunes missing paths, whitelists fields, caps newest 5000 records and removes stale keys', () => {
+  const {home}=setup(), file=transcript([userRow('metadata test')]), entries={};
+  for(let i=0;i<5002;i++) entries[i.toString(16).padStart(8,'0')]={transcriptPath:encodePath(file),slug:'known-12345678',ts:i,size:10,incognito:false,title:'NEVER_PERSIST_TITLE',path:file};
+  entries.deadbeef={transcriptPath:encodePath(path.join(runDir,'missing-log.jsonl')),slug:'',ts:99999,size:-1,incognito:false};
+  const catalog=updateCatalog(home,entries);
+  assert(Object.keys(catalog).length>0&&Object.keys(catalog).length<=5000);assert(!catalog['00000000']);assert(catalog['00001389']);assert(!catalog.deadbeef);
+  assert(fs.statSync(path.join(home,'state','catalog.json')).size<600_000);
+  for(const row of Object.values(catalog))assert.deepEqual(Object.keys(row).sort(),['transcriptPath','slug','ts','size','incognito'].sort());
+  const text=read(path.join(home,'state','catalog.json'));assert(!text.includes('NEVER_PERSIST_TITLE'));assert(!text.includes(file));
+  const {home:other,cfg}=setup();
+  atomicWrite(path.join(other,'state','catalog.json'),JSON.stringify({deadbeef:entries.deadbeef}));
+  collectSessions(other,cfg,baseEnv);assert(!readJSON(path.join(other,'state','catalog.json')).deadbeef);
+  const brain=fs.mkdtempSync(path.join(runDir,'replacement-brain-'));
+  const found=historySession(brain,[userRow('RecoveredCatalogNeedle')]);
+  atomicWrite(path.join(other,'state','catalog.json'),JSON.stringify({[found.id]:entries.deadbeef}));
+  assert(recall(other,cfg,['RecoveredCatalogNeedle'],{...baseEnv,AGY_MEMORY_BRAIN_DIRS:brain}).includes(found.id.slice(0,8)));
+});
+
+test('v0.3 recalls scan at least 300 sessions, stop only after enough complete hits, and --all reaches old exact phrases', () => {
+  const {home,cfg,brain,env}=recallSetup(), now=Date.now();
+  for(let i=0;i<300;i++)historySession(brain,[userRow('alpha'),aiRow('beta')],{ts:now-i*1000});
+  const old=historySession(brain,[userRow('alpha beta coldunique')],{ts:now-301000});
+  let opened=0;const original=fs.openSync;
+  fs.openSync=function(file,...args){if(path.basename(String(file))==='transcript.jsonl')opened++;return original.call(this,file,...args);};
+  let normal,full;
+  try {
+    normal=recall(home,cfg,['alpha','beta','--limit','1'],env);
+    opened=0;full=recall(home,cfg,['--all','alpha','beta','--limit','1'],env);
+    assert.equal(opened,301);
+    opened=0;assert(recall(home,cfg,['coldunique','--limit','1'],env).includes(old.id.slice(0,8)));assert.equal(opened,301);
+    opened=0;recall(home,cfg,['alpha','beta','--limit','1'],env);assert.equal(opened,300);
+  }finally{fs.openSync=original;}
+  assert(!normal.includes(old.id.slice(0,8)));assert(full.includes(old.id.slice(0,8)));
+});
+
+test('v0.3 coarse filtering avoids parsing noise and irrelevant rows, while late privacy checks always parse', () => {
+  const {home,cfg,brain,env}=recallSetup();
+  const session=historySession(brain,[{type:'GENERIC',content:'COARSE_NOISE'},{type:'SYSTEM_MESSAGE',content:'COARSE_SYSTEM'},userRow('COARSE_UNRELATED'),userRow('COARSE_MATCH'),userRow('COARSE_LATE #nomem')]);
+  collectSessions(home,cfg,env);
+  const original=JSON.parse,parsed=[];
+  JSON.parse=function(text,...args){if(typeof text==='string'&&/^\{"type":/.test(text))parsed.push(text);return original.call(this,text,...args);};
+  try{assert.equal(recall(home,cfg,['COARSE_MATCH'],env),'未在本地历史对话中找到匹配内容。');}finally{JSON.parse=original;}
+  assert.equal(parsed.length,2);assert(parsed.some(s=>s.includes('COARSE_LATE')));assert(!parsed.some(s=>s.includes('COARSE_UNRELATED')));
+  assert(readJSON(path.join(home,'state','catalog.json'))[session.id].incognito);
+});
+
+test('v0.3 data-dir migration copies data and git history losslessly, preserves source and pointer on ordinary upgrades, and routes installed hooks/CLI', async () => {
+  const {home}=setup(), target=path.join(runDir,'data-plugin'), next=path.join(runDir,'new-data');
+  atomicWrite(path.join(home,'memory','pinned.md'),'# 明确偏好\n## 全局\n- 喜欢先给结论\n');
+  seedRollout(home,{consolidated:true});commit(home,'data-copy-fixture');
+  atomicWrite(path.join(home,'trash','preserved.txt'),'OLD_TRASH');
+  const snapshot=new Map(walk(home).map(file=>[path.relative(home,file),fs.readFileSync(file)]));
+  const install=await child('scripts/install.mjs',home,{}, {AGY_MEMORY_PLUGIN_DIR:target},['install','--data-dir',next]);
+  assert.equal(install.code,0,install.stderr);assert(install.stdout.includes('旧目录全部保留'));
+  assert.equal(read(path.join(target,'.data-dir')).trim(),next);
+  for(const [rel,bytes]of snapshot){assert.deepEqual(fs.readFileSync(path.join(home,rel)),bytes);if(!rel.startsWith(`trash${path.sep}`))assert.deepEqual(fs.readFileSync(path.join(next,rel)),bytes);}
+  assert(!fs.existsSync(path.join(next,'trash','preserved.txt')));
+  const env={AGY_MEMORY_HOME:'',AGY_MEMORY_PLUGIN_DIR:target};
+  assert.equal(memHome({...env}),next);
+  assert.equal(memHome({...env,AGY_MEMORY_HOME:home}),home);
+  assert.equal(memHome({PLUGIN_DATA:ROOT}),path.join(os.homedir(),'.gemini','agy-memory-data'));
+  const script=rel=>path.relative(ROOT,path.join(target,rel));
+  const start=await child(script('hooks/session-start.mjs'),home,{workspacePaths:[ROOT]},env);
+  assert.equal(start.code,0,start.stderr);assert(JSON.parse(start.stdout).injectSteps[0].systemMessage.systemMessage.includes(next.replaceAll('\\','/')));
+  hold(next);
+  const file=transcript([userRow('pointer hook event')]);
+  const stop=await child(script('hooks/stop.mjs'),home,payload(file),env);assert.deepEqual(JSON.parse(stop.stdout),{decision:'allow'});
+  assert(read(path.join(next,'state','queue.jsonl')).includes(id));assert(!fs.existsSync(path.join(home,'state','queue.jsonl')));
+  const status=await child(script('scripts/memctl.mjs'),home,{},env,['status']);assert.equal(JSON.parse(status.stdout).home,next);
+  const upgrade=await child('scripts/install.mjs',home,{},env,['install']);assert.equal(upgrade.code,0,upgrade.stderr);
+  assert.equal(read(path.join(target,'.data-dir')).trim(),next);
+  assert.equal(memHome({AGY_MEMORY_PLUGIN_DIR:target}),next);
+  assert(!fs.existsSync(path.join(ROOT,'.data-dir')));
+});
+
+test('v0.3 output caps, path pointer parsing and Node 20 builtins remain bounded', () => {
+  const {home,cfg,brain,env}=recallSetup();
+  for(let i=0;i<10;i++)historySession(brain,[aiRow('BudgetNeedle\n'+'detail '.repeat(3000))]);
+  const output=recall(home,cfg,['BudgetNeedle','--limit','10'],env);assert(output.length+1<=6500);assert(output.includes('查看完整上下文'));
+  const one=collectSessions(home,cfg,env)[0];assert(chat(home,cfg,[one.id],env).length+1<=10000);
+  for(const dir of ['lib','hooks','worker','scripts'])for(const file of walk(path.join(ROOT,dir)).filter(f=>f.endsWith('.mjs')))assert(!read(file).includes('node:sqlite'));
+  const plugin=fs.mkdtempSync(path.join(runDir,'pointer-'));
+  atomicWrite(path.join(plugin,'.data-dir'),'\uFEFF  '+home+'\n');assert.equal(memHome({AGY_MEMORY_PLUGIN_DIR:plugin}),home);
+  atomicWrite(path.join(plugin,'.data-dir'),'  \n');assert.equal(memHome({AGY_MEMORY_PLUGIN_DIR:plugin}),path.join(os.homedir(),'.gemini','agy-memory-data'));
+});
+
+test('v0.3 production brain enumeration covers desktop, CLI and IDE under an isolated home', () => {
+  const {home,cfg}=setup(), fakeHome=fs.mkdtempSync(path.join(runDir,'fake-os-home-'));
+  for(const name of ['antigravity','antigravity-cli','antigravity-ide','unrelated'])historySession(path.join(fakeHome,'.gemini',name,'brain'),[userRow('AutoDiscoveryNeedle')]);
+  const original=os.homedir;os.homedir=()=>fakeHome;
+  try{const sessions=collectSessions(home,cfg,{});assert.equal(sessions.length,3);assert(recall(home,cfg,['AutoDiscoveryNeedle'],{}).includes('历史回溯'));}finally{os.homedir=original;}
+});
+
+test('v0.3 worker honors the permanent catalog privacy flag even when a truncated source lacks the marker', async () => {
+  const {home}=setup();const file=transcript([userRow('记住：以后回答简洁')]);
+  updateCatalog(home,{[id]:{transcriptPath:encodePath(file),slug:'',ts:Date.now(),size:fs.statSync(file).size,incognito:true}});
+  hold(home);await queue(home,file,'记住：以后回答简洁');unlink(path.join(home,'state','worker.lock'));
+  await runWorker({home,force:true});
+  assert.equal(listRollouts(home).length,0);assert(!read(path.join(home,'memory','pinned.md')).includes('- '));
+  assert(readJSON(path.join(home,'state','convs.json'))[id].incognito);
+});
+
+test('v0.3 audit regressions: inline [agy-memory] code survives, self-queries skip, steady reads do zero writes, slug headers show, and races fail safe', async () => {
+  const {home,cfg,brain,env}=recallSetup();
+  const wsSlug=workspace(ROOT).slug;
+  const session=historySession(brain,[
+    userRow('请优化 [agy-memory] 注入头前缀逻辑'),
+    aiRow('已更新 [agy-memory] 注入组装代码',[
+      {name:'write_file',args:{Path:'D:/repo/compose.mjs',Content:'export const PREFIX = "[agy-memory] InlineCodeSurvives";'}},
+      {name:'run_command',args:{CommandLine:'node "C:/plugin/scripts/memctl.mjs" recall SelfQueryNoise'}},
+      {name:'run_command',args:{CommandLine:'node scripts/bench-hooks.mjs RealBenchCmd'}}
+    ]),
+    aiRow('[agy-memory] PureInjectedBlockNoise')
+  ],{ws:ROOT});
+  const hit=recall(home,cfg,['InlineCodeSurvives','--code'],env);
+  assert(hit.includes('InlineCodeSurvives'));assert(hit.includes(wsSlug));
+  assert.equal(recall(home,cfg,['SelfQueryNoise'],env),'未在本地历史对话中找到匹配内容。');
+  assert.equal(recall(home,cfg,['PureInjectedBlockNoise'],env),'未在本地历史对话中找到匹配内容。');
+  const fullChat=chat(home,cfg,[session.id.slice(0,8)],env);
+  assert(fullChat.includes(wsSlug));assert(fullChat.includes('已更新 [agy-memory] 注入组装代码'));
+  assert(fullChat.includes('RealBenchCmd'));assert(!fullChat.includes('SelfQueryNoise'));assert(!fullChat.includes('PureInjectedBlockNoise'));
+
+  let writes=0;const origWrite=fs.writeFileSync;
+  fs.writeFileSync=function(...args){writes++;return origWrite.apply(this,args);};
+  try{recall(home,cfg,['InlineCodeSurvives'],env);chat(home,cfg,[session.id.slice(0,8)],env);}finally{fs.writeFileSync=origWrite;}
+  assert.equal(writes,0,'steady-state recall/chat must not rewrite catalog or lock files');
+
+  assert.equal(streamLines(path.join(runDir,'vanished-mid-scan.jsonl'),()=>{}),false);
+  if(process.platform==='win32'){
+    const target=path.join(runDir,'case-plugin'),dataDir=path.join(runDir,'CaseData');
+    mkdir(path.join(dataDir,'memory'));atomicWrite(path.join(dataDir,'memory','pinned.md'),'# 明确偏好\n## 全局\n- 保持幂等\n');
+    atomicWrite(path.join(target,'.data-dir'),dataDir.toUpperCase()+'\n');
+    const same=await child('scripts/install.mjs',dataDir,{},{AGY_MEMORY_HOME:'',AGY_MEMORY_PLUGIN_DIR:target},['install','--data-dir',dataDir.toLowerCase()]);
+    assert.equal(same.code,0,same.stderr);
+  }
+});
+
+test('v0.3 third-party audit: backslash/quote queries, dev health/diagnostics terms, per-line privacy, exit_plan_mode, CJK unspaced fallback, search hint and zero plugin-dir cache', async () => {
+  for(const devPhrase of ['环境健康检查 /healthz 接口正常','运行 diagnostics 故障诊断日志','采用外科手术式修改与手术式补丁','check service health and compiler diagnostics']){
+    assert.equal(isSensitive(devPhrase),false,`dev phrase falsely flagged: ${devPhrase}`);
+  }
+  for(const realSensitive of ['个人健康有问题需要住院做手术','临床诊断出抑郁','mental health therapy','diagnosed with diabetes']){
+    assert.equal(isSensitive(realSensitive),true,`real sensitive missed: ${realSensitive}`);
+  }
+
+  const {home,cfg,brain,env}=recallSetup();
+  const session=historySession(brain,[
+    userRow('请讨论模电第六章'),
+    aiRow('理想运放的共模增益为零，下面给出方案',[
+      {name:'exit_plan_mode',args:{plan:'## 架构规划\n采用双缓冲流式方案 PlanBlueprintNeedle'}},
+      {name:'write_file',args:{Path:String.raw`D:\repo\server\health.mjs`,Content:[
+        '// 环境健康检查与 diagnostics',
+        String.raw`const dir = "D:\repo\server";`,
+        String.raw`const bom = /^\uFEFF/;`,
+        '// 我有糖尿病单行注释不应连坐整份文件',
+        'export function keepHealthyServer() { return dir; }'
+      ].join('\n')}}
+    ])
+  ],{ws:ROOT});
+
+  assert(recall(home,cfg,[String.raw`D:\repo\server`],env).includes('keepHealthyServer'));
+  assert(recall(home,cfg,[String.raw`\uFEFF`],env).includes('keepHealthyServer'));
+  assert(recall(home,cfg,['"d:\\repo\\server"'],env).includes('keepHealthyServer'));
+  assert(recall(home,cfg,['PlanBlueprintNeedle'],env).includes('提交方案计划'));
+  assert(recall(home,cfg,['模电共模增益推导'],env).includes('长词自动拆解命中'));
+
+  const chatOut=chat(home,cfg,[session.id.slice(0,8)],env);
+  assert(chatOut.includes('keepHealthyServer'));
+  assert(chatOut.includes('环境健康检查与 diagnostics'));
+  assert(!chatOut.includes('糖尿病'));
+
+  const missSearch=await cli(home,'search','NonExistentSummaryToken');
+  assert.equal(missSearch.code,0);assert(missSearch.stdout.includes('recall'));
+
+  const isolatedPlugin=path.join(runDir,'no-c-cache-plugin');
+  await child('scripts/install.mjs',home,{},{AGY_MEMORY_PLUGIN_DIR:isolatedPlugin},['install']);
+  await child(path.relative(ROOT,path.join(isolatedPlugin,'hooks','session-start.mjs')),home,{workspacePaths:[ROOT]});
+  assert.equal(fs.existsSync(path.join(isolatedPlugin,'.runtime')),false,'installed plugin directory must not write .runtime cache on C drive');
 });

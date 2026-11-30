@@ -13,6 +13,11 @@ import { safeText, isSensitive, forgotten, minimize } from '../lib/redact.mjs';
 import { initializeMemory, emptySummary, forgetWords, pin, commit, cleanMarkdown,
   listRollouts, writeRollout, validateConsolidation, writeMemory } from '../lib/store.mjs';
 import { insertRecentRoute, referencedRollouts, limitSummary } from '../lib/summary.mjs';
+import { updateCatalog } from '../lib/recall.mjs';
+
+const catalogEntry = conv => ({ transcriptPath: conv.transcriptPath, slug: conv.slug, ts: conv.lastStopTs,
+  size: conv.processedSize ?? -1, incognito: !!conv.incognito });
+function syncCatalog(home, entries) { try { updateCatalog(home, entries); } catch {} }
 
 function drainQueue(home, convs, cfg) {
   const state = path.join(home, 'state');
@@ -23,6 +28,7 @@ function drainQueue(home, convs, cfg) {
   for (const name of files) {
     const file = path.join(state, name);
     if (!fs.existsSync(path.join(state, 'paused'))) {
+      const catalog = {};
       for (const line of read(file).split('\n')) {
         let event;
         try { event = JSON.parse(line); } catch { continue; }
@@ -36,9 +42,11 @@ function drainQueue(home, convs, cfg) {
           incognito: !!old.incognito || !!event.incognito,
           processedSize: undefined,
           explicitPending: event.terminationReason !== 'USER_CANCELED' && (!!old.explicitPending || !!event.explicit) };
+        catalog[event.conversationId] = catalogEntry(convs[event.conversationId]);
       }
       // Commit the index before removing a consumed event file (crash replay is idempotent).
       writeJSON(path.join(state, 'convs.json'), convs);
+      if (Object.keys(catalog).length) syncCatalog(home, catalog);
     }
     unlink(file);
   }
@@ -61,8 +69,10 @@ export async function runWorker({ home = memHome(), force = false } = {}) {
       if (fs.existsSync(path.join(state, 'paused'))) return true;
       let nextDue = Infinity, remaining = false;
       const words = forgetWords(home);
+      const catalog = readJSON(path.join(state, 'catalog.json'));
       const workspaces = readJSON(path.join(state, 'workspaces.json'));
       for (const [id, conv] of Object.entries(convs)) {
+        if (catalog[id]?.incognito) conv.incognito = true;
         if (Date.now() >= deadline) { remaining = true; break; }
         if (excluded(decodePath(workspaces[conv.slug]?.path), cfg)) { conv.explicitPending = false; continue; }
         const tfPath = decodePath(conv.transcriptPath);
@@ -70,7 +80,7 @@ export async function runWorker({ home = memHome(), force = false } = {}) {
         try { tfSize = fs.statSync(tfPath).size; } catch {}
         if (!conv.explicitPending && (tfSize < 0 || (conv.processedSize !== undefined && tfSize === conv.processedSize))) continue;
         const transcript = readTranscript(tfPath, conv.processedStepIdx, cfg.incognitoMarker);
-        if (transcript.incognito) conv.incognito = true;
+        if (transcript.incognito) { conv.incognito = true; syncCatalog(home, { [id]: catalogEntry(conv) }); }
         if (conv.incognito) { conv.explicitPending = false; conv.processedStepIdx = transcript.lastStepIdx; conv.processedSize = tfSize; continue; }
         if (conv.explicitPending) {
           const text = preference(transcript.latestUser, words);
@@ -91,7 +101,8 @@ export async function runWorker({ home = memHome(), force = false } = {}) {
             { ...cfg, codexTimeoutSec: Math.min(cfg.codexTimeoutSec, Math.max(1, (deadline - Date.now()) / 1000)) }, transcript);
           if (fs.existsSync(path.join(state, 'paused'))) return true;
           if (readTranscript(decodePath(conv.transcriptPath), -1, cfg.incognitoMarker).incognito) {
-            conv.incognito = true; conv.processedStepIdx = transcript.lastStepIdx; continue;
+            conv.incognito = true; syncCatalog(home, { [id]: catalogEntry(conv) });
+            conv.processedStepIdx = transcript.lastStepIdx; continue;
           }
           if (!result.value.skip) {
             const summary = safeText(result.value.summary, words, 120);
@@ -175,10 +186,11 @@ export async function runWorker({ home = memHome(), force = false } = {}) {
       if (queued && Date.now() < deadline) continue;
       if (!remaining && !queued) {
         let pruned = false;
+        const archived = {};
         for (const [id, conv] of Object.entries(convs)) {
-          if (Date.now() - (conv.lastStopTs || 0) > 60 * 86400_000) { delete convs[id]; pruned = true; }
+          if (Date.now() - (conv.lastStopTs || 0) > 60 * 86400_000) { archived[id] = catalogEntry(conv); delete convs[id]; pruned = true; }
         }
-        if (pruned) writeJSON(path.join(state, 'convs.json'), convs);
+        if (pruned) { syncCatalog(home, archived); writeJSON(path.join(state, 'convs.json'), convs); }
         unlink(path.join(state, 'pending'));
         const referenced = referencedRollouts(read(path.join(home, 'memory', 'memory_summary.md')));
         for (const roll of listRollouts(home)) {

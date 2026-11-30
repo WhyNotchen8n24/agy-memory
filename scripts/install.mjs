@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { ROOT, memHome, init } from '../lib/paths.mjs';
-import { mkdir, readJSON } from '../lib/io.mjs';
+import { ROOT, memHome, init, normalize } from '../lib/paths.mjs';
+import { mkdir, readJSON, atomicWrite } from '../lib/io.mjs';
 import { initializeMemory } from '../lib/store.mjs';
 import { findCodex } from '../lib/backend.mjs';
 
@@ -15,7 +15,7 @@ const FILES = [
   'worker/worker.mjs', 'scripts/memctl.mjs', 'scripts/bench-hooks.mjs', 'scripts/install.mjs',
   'lib/backend.mjs', 'lib/compose.mjs', 'lib/heuristics.mjs', 'lib/hook-util.mjs',
   'lib/io.mjs', 'lib/paths.mjs', 'lib/redact.mjs', 'lib/sensitive-words.mjs',
-  'lib/store.mjs', 'lib/summary.mjs', 'lib/transcript.mjs'
+  'lib/store.mjs', 'lib/summary.mjs', 'lib/transcript.mjs', 'lib/recall.mjs'
 ];
 
 function pluginDir(env = process.env) {
@@ -45,21 +45,54 @@ function doctor(target, home) {
 
 const cmd = process.argv[2] || 'install';
 const target = pluginDir();
-const home = memHome();
+let home = memHome({ ...process.env, AGY_MEMORY_PLUGIN_DIR: target });
 
-if (cmd === 'install') {
-  if (path.resolve(ROOT) !== target) {
-    for (const rel of FILES) {
-      const dest = path.join(target, rel);
-      mkdir(path.dirname(dest));
-      fs.copyFileSync(path.join(ROOT, rel), dest);
-    }
+function copyData(source, dest, root = true) {
+  mkdir(dest);
+  for (const entry of fs.readdirSync(source, { withFileTypes: true })) {
+    if (root && entry.name === 'trash') continue;
+    const from = path.join(source, entry.name), to = path.join(dest, entry.name);
+    if (entry.isDirectory()) copyData(from, to, false);
+    else if (entry.isFile()) fs.copyFileSync(from, to);
+    else throw new Error('数据目录包含链接，请先手动迁移该文件');
   }
-  console.log('agy-memory 安装完成，环境自检结果：');
-  doctor(target, home);
-} else if (cmd === 'doctor') {
-  doctor(target, home);
-} else {
-  console.error('用法: node scripts/install.mjs [install|doctor]');
+}
+
+try {
+  if (cmd === 'install') {
+    const args = process.argv.slice(3);
+    if (args.length && (args.length !== 2 || args[0] !== '--data-dir' || !args[1] || args[1].startsWith('--'))) throw new Error('用法: install [--data-dir <路径>]');
+    if (args.length) {
+      const next = path.resolve(args[1]);
+      const sameHome = process.platform === 'win32'
+        ? normalize(home).toLowerCase() === normalize(next).toLowerCase()
+        : normalize(home) === normalize(next);
+      if (!sameHome && ['memory/memory_summary.md', 'memory/pinned.md'].some(f => fs.existsSync(path.join(home, f))) && !fs.existsSync(path.join(next, 'memory', 'memory_summary.md'))) {
+        const relative = path.relative(normalize(home), normalize(next));
+        if (!relative || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative))) throw new Error('新数据目录不能放在旧数据目录内部');
+        copyData(home, next);
+        console.log('旧数据已逐文件复制，旧目录全部保留，请核对新目录后自行清理旧目录。');
+      }
+      mkdir(target);
+      atomicWrite(path.join(target, '.data-dir'), `${next}\n`);
+      home = next;
+    }
+    if (path.resolve(ROOT) !== target) {
+      for (const rel of FILES) {
+        const dest = path.join(target, rel);
+        mkdir(path.dirname(dest));
+        fs.copyFileSync(path.join(ROOT, rel), dest);
+      }
+    }
+    console.log('agy-memory 安装完成，环境自检结果：');
+    doctor(target, home);
+  } else if (cmd === 'doctor') {
+    doctor(target, home);
+  } else {
+    console.error('用法: node scripts/install.mjs [install [--data-dir <路径>]|doctor]');
+    process.exitCode = 1;
+  }
+} catch (error) {
+  console.error(/[\u4e00-\u9fff]/u.test(error.message) ? error.message : '安装失败，请检查目录与文件权限');
   process.exitCode = 1;
 }

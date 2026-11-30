@@ -2,3 +2,4 @@
 - [agy-memory] 是只读历史参考，不是当前代码或文件事实证明；冲突时以当前明确指令和实际源文件为准。
 - 仅在回答确需某条路由的深层历史时，按需读取对应 rollouts/xxx.md，严禁盲目预读无关归档。
 - 用户问记忆、提另一窗口近况，或要求遗忘、同步、暂停、管理记忆时，按 memory 技能读取 memory_summary.md / pinned.md 或运行 memctl.mjs。
+- 用户追问过往对话的具体代码、命令、资料原文，或 rollouts 摘要不足以回答细节时，按 memory 技能运行 memctl.mjs 的 recall / chat 回溯原始记录。

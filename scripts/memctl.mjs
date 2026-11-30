@@ -20,7 +20,10 @@ try {
     if (!token) throw new Error('worker 正在整理，请稍后重试');
   }
   const file = name => path.join(home, 'memory', name);
-  if (command === 'status') {
+  if (['recall', 'chat'].includes(command)) {
+    const recall = await import('../lib/recall.mjs');
+    console.log(recall[command](home, cfg, args));
+  } else if (command === 'status') {
     const state = readJSON(path.join(home, 'state', 'backend.json'));
     const pending = new Set();
     for (const line of read(path.join(home, 'state', 'queue.jsonl')).split('\n')) {
@@ -55,9 +58,11 @@ try {
     const query = args.join(' ').toLowerCase();
     if (!query) throw new Error('请提供搜索词');
     const files = [...memoryFiles(home).map(file), ...listRollouts(home).map(r => r.file)];
+    let hits = 0;
     for (const source of files) read(source).split('\n').forEach((line, i) => {
-      if (line.toLowerCase().includes(query)) console.log(`${path.relative(home, source)}:${i + 1}: ${line}`);
+      if (line.toLowerCase().includes(query)) { hits++; console.log(`${path.relative(home, source)}:${i + 1}: ${line}`); }
     });
+    if (!hits) console.log('未在提炼记忆中命中；如需搜索过往原始对话、代码或命令，请改用 recall 命令。');
   } else if (command === 'forget') {
     const query = safeText(args.join(' '));
     if (query.length < 2) throw new Error('遗忘词至少两个字符，且不能包含敏感信息');
