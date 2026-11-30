@@ -1,17 +1,44 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { hook, startWorker } from '../lib/hook-util.mjs';
+import { hook, startWorker, startKeyAction } from '../lib/hook-util.mjs';
 import { memHome, config, encodePath, excluded, conversationId } from '../lib/paths.mjs';
 import { isExplicit } from '../lib/heuristics.mjs';
 import { stripPrivate } from '../lib/redact.mjs';
 
+function cleanPrompt(text) {
+  return stripPrivate(text).replace(/<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|SYSTEM_REMINDER)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi, '')
+    .replace(/<\/?USER_REQUEST\b[^>]*>/gi, '').trim();
+}
+function detectKeyAction(input, transcriptPath) {
+  const line = cleanPrompt(input).replace(/^\/memory\s+/i, '').trim();
+  if (line && line.length <= 48 && !/[?？\r\n]/.test(line)) {
+    if (/^(?:请|帮我)?(?:弹窗|打开密码框|打开窗口)?(?:填入|配置|设置|更换|修改|更新|添加)(?:一下)?(?:备用\s*)?(?:DeepSeek\s*)?(?:API\s*)?Key[。！!]*$/i.test(line)) return 'set-key';
+    if (/^(?:请|帮我)?(?:清除|删除|移除|清空)(?:一下)?(?:已有的?\s*|已存的?\s*)?(?:备用\s*)?(?:DeepSeek\s*)?(?:API\s*)?Key[。！!]*$/i.test(line)) return 'clear-key';
+  }
+  if (!/(?:key|密钥)/i.test(line) || typeof transcriptPath !== 'string') return '';
+  let fd;
+  try {
+    fd = fs.openSync(transcriptPath, 'r');
+    const size = fs.fstatSync(fd).size, len = Math.min(size, 8192), buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, size - len);
+    const tail = buf.toString('utf8');
+    if (tail.includes('[agy-memory:set-key]')) return 'set-key';
+    if (tail.includes('[agy-memory:clear-key]')) return 'clear-key';
+  } catch {} finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
+  return '';
+}
+
 await hook({ decision: 'allow' }, payload => {
   const home = memHome(), cfg = config(home);
+  const input = typeof payload.lastUserInput === 'string' ? payload.lastUserInput : '';
+  if (payload.terminationReason !== 'USER_CANCELED') {
+    const keyAction = detectKeyAction(input, payload.transcriptPath);
+    if (keyAction) { startKeyAction(home, keyAction); return; }
+  }
   const ws = typeof payload.workspacePaths?.[0] === 'string' ? payload.workspacePaths[0] : '';
   const state = path.join(home, 'state');
   if (fs.existsSync(path.join(state, 'paused')) || excluded(ws, cfg)) return;
   if (typeof payload.conversationId !== 'string' || typeof payload.transcriptPath !== 'string') return;
-  const input = typeof payload.lastUserInput === 'string' ? payload.lastUserInput : '';
   const incognito = input.includes('[agy-memory-internal]') || !!cfg.incognitoMarker && input.includes(cfg.incognitoMarker);
   const event = {
     conversationId: conversationId(payload.conversationId), transcriptPath: encodePath(payload.transcriptPath),

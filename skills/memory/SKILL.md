@@ -16,7 +16,7 @@ description: 查看、搜索、同步、遗忘、暂停或管理本机记忆，�
 例如 Node 路径表达式：path.resolve(path.dirname(skillAbsolutePath), '..', '..', 'scripts', 'memctl.mjs')。
 执行 `node "<解析得到的绝对路径>" <子命令>`，**禁止**按当前工作区运行 `./scripts/memctl.mjs`。
 
-用户点击“填入备用 DeepSeek API Key”或要求配置、更换 Key 时，直接用原生 run_command 执行 `node "<插件根目录>/scripts/memctl.mjs" set-key`，设置 WaitMsBeforeAsync: 10000、NotificationTimeoutSeconds: 120。让用户在弹出的 Windows 遮罩框内操作；若命令转入后台，等待同一命令完成，不重复启动。收到明确清除请求时运行同一路径的 `clear-key`。聊天中绝不索取、显示或复述 Key，也不代用户通过命令行或管道传入。
+用户点击“弹窗配置备用 DeepSeek API Key”或要求配置、更换、填入备用 Key 时，**禁止调用 run_command**（终端沙盒会隔离桌面窗口），直接不调任何工具简短回复：“正在为你弹出 Windows 系统安全密码框，请在屏幕中央的弹窗中粘贴 Key 并点击保存并生效。[agy-memory:set-key]”。收到明确清除备用 Key 请求时，同样不调工具直接回复：“正在清除系统凭据库中的备用 API Key。[agy-memory:clear-key]”。宿主 Stop 钩子会在本回合结束瞬间直接在主桌面拉起遮罩密码框或执行清除。聊天中绝不索取、显示或复述 Key。
 
 支持 status、show [summary|global|pinned|recent|workspace <path>]、search <query>、forget <query>、sync、pause、resume、history、rollback <commit-or-version>、export <目标目录>、import <md文件路径>、wipe --yes。
 show 默认 summary，global 为兼容别名；recent 输出近期路由；workspace 输出指定工作区近期路由和较早索引。

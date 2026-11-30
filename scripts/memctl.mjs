@@ -27,10 +27,14 @@ try {
     console.log(recall[command](home, cfg, args));
   } else if (command === 'set-key' || command === 'clear-key') {
     if (args.length && !(command === 'set-key' && args.length === 1 && args[0] === '--stdin')) throw new Error('密钥管理参数无效');
-    let result;
+    let result, dialogToken;
+    const dialogLock = path.join(home, 'state', 'key-dialog.lock');
     if (command === 'clear-key') result = deleteApiKey();
-    else if (!args.length) result = promptAndSaveApiKey();
-    else {
+    else if (!args.length) {
+      dialogToken = acquireLock(dialogLock);
+      if (!dialogToken) { console.log('密码输入框已在打开状态。'); process.exit(0); }
+      try { result = promptAndSaveApiKey(); } finally { releaseLock(dialogLock, dialogToken); }
+    } else {
       const chunks = [];
       let size = 0;
       for await (const chunk of process.stdin) {

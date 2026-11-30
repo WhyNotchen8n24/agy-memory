@@ -2,12 +2,7 @@
 
 > **给 Windows 上的 Google Antigravity 装上“跨窗口真记性”——换个新窗口照样记得你刚刚聊过什么、你的沟通和工作习惯、之前项目的进展，连几周前写过的代码和资料也能一句大白话翻出来。**
 
-![Node.js >= 20](https://img.shields.io/badge/Node.js-%3E%3D20-339933)
-![Platform](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Windows%2010%2F11-informational)
-![Zero Dependencies](https://img.shields.io/badge/%E4%BE%9D%E8%B5%96-0%20%E7%AC%AC%E4%B8%89%E6%96%B9%E5%8C%85-blue)
-![No Daemon](https://img.shields.io/badge/%E5%90%8E%E5%8F%B0-0%20%E5%B8%B8%E9%A9%BB%E8%BF%9B%E7%A8%8B-brightgreen)
-![Local First](https://img.shields.io/badge/%E5%AD%98%E5%82%A8-%E7%BA%AF%E6%9C%AC%E6%9C%BA%20Markdown-orange)
-![License: MIT](https://img.shields.io/badge/License-MIT-lightgrey)
+`Windows 10/11` | `Node.js >= 20` | `0 第三方包` | `0 常驻进程` | `纯本机 Markdown` | `MIT License`
 
 装上 **`agy-memory`** 之后平时**完全不用管它**，照常聊天干活就行：它会全自动把你的跨窗口记忆串起来，开哪个新窗口都能直接接上话。没有装 Codex 也能满血用，后台会自动按 **`Codex CLI` -> `Antigravity CLI` -> `DeepSeek API` -> `本地基础规则`** 顺序无缝顺延。
 
@@ -52,7 +47,7 @@
    平时照常聊天就行，不用手动记笔记或写提示词。对话停下来满 **3 分钟**或连续聊满 **6 轮**，后台自动整理并在整理完立刻退出；明确说 `记住：...` 则 **1～2 秒**置顶生效，带上“这个项目”或“本项目”可只对当前项目生效。
 2. **多引擎无缝顺延，没有 Codex 照样满血用**
    - 后台默认优先调用本机 `Codex CLI`；没装 Codex、超时或额度满了，当场自动顺延改用 Antigravity 自带的 `agy` 引擎；
-   - 还可以在 Antigravity 插件详情页直接点 **`填入备用 DeepSeek API Key`**，弹出 Windows 原生遮罩密码框粘贴保存，填完即刻生效，顺延到 DeepSeek 时无缝衔接；断网时还有纯本地规则保底；
+   - 还可以在 Antigravity 插件详情页直接点 **`弹窗配置备用 DeepSeek API Key`** 并回车发送指令，桌面中央会立即弹出独立的 Windows 原生遮罩密码框，粘贴保存即刻生效，顺延到 DeepSeek 时无缝衔接；断网时还有纯本地规则保底；
    - **严格保护 Key 隐私**：只做填入工作并直接加密存入 Windows 系统凭据库，密码框每次打开都是空白，配置文件、聊天记录、状态面板和日志里绝不保存也不显示填入的内容。
 3. **干多件事不串台，进度自动翻新**
    就算你在同一个文件夹底下既写代码、又记学习笔记、又处理别的事，它也会按主题分开记录、标清 `[进行中 / 已完成 / 计划]`；事情做完后旧的 `[进行中]` 自动翻新成 `[已完成]`，还会提醒 AI 改代码前先核对真实源文件，不被过时记忆带偏。
@@ -118,7 +113,7 @@ node scripts/install.mjs install --data-dir "D:\agy-memory-data"
 
 | 你想做的事 | 直接操作或跟 AI 说 |
 | :--- | :--- |
-| 填入或更换备用 DeepSeek API Key | 在插件页面点 `填入备用 DeepSeek API Key` 在弹窗里粘贴保存 |
+| 填入或更换备用 DeepSeek API Key | 在插件页面点 `弹窗配置备用 DeepSeek API Key` 回车发送，在弹出的独立系统密码框里粘贴保存 |
 | 清除已存的备用 API Key | 在弹窗里点 `清除已有 Key`，或直接说 `清除备用 API Key` |
 | 两个窗口同时开着，想让旧窗口立刻读到另一窗口刚聊的事 | `先同步一下记忆，再读一下最新的记忆` |
 | 看看目前记住了什么 | `你记得我哪些习惯？` |
@@ -174,7 +169,7 @@ node "$plugin\scripts\memctl.mjs" recall 函数名 --code
 node "$plugin\scripts\memctl.mjs" chat <会话短ID> --range 10-20
 node "$plugin\scripts\memctl.mjs" chat <会话短ID> --out "<导出路径.md>"
 
-# 源码仓库内运行 83 项离线测试与钩子耗时基准
+# 源码仓库内运行 84 项离线测试与钩子耗时基准
 node --test
 node scripts/bench-hooks.mjs
 ```

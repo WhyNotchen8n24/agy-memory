@@ -9,5 +9,5 @@
   },
   "homepage": "https://github.com/WhyNotchen8n24/agy-memory",
   "repository": "https://github.com/WhyNotchen8n24/agy-memory",
-  "suggestedPrompts": ["你记得我哪些习惯？", "帮我找回以前写过的某段代码", "填入备用 DeepSeek API Key"]
+  "suggestedPrompts": ["你记得我哪些习惯？", "帮我找回以前写过的某段代码", "弹窗配置备用 DeepSeek API Key"]
 }

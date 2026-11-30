@@ -1434,7 +1434,7 @@ test('v0.4 isolated Windows vault, stdin, 401/402, immediate retry, status, doct
 test('v0.4 Windows-only instructions, plugin entry and installation inventory match runtime files', () => {
   const doc = read(path.join(ROOT,'README.md'));
   assert(!/[（）]|macOS|Linux/u.test(doc));
-  assert.equal(readJSON(path.join(ROOT,'plugin.json')).suggestedPrompts.at(-1),'填入备用 DeepSeek API Key');
+  assert.equal(readJSON(path.join(ROOT,'plugin.json')).suggestedPrompts.at(-1),'弹窗配置备用 DeepSeek API Key');
   const manifest = read(path.join(ROOT,'scripts','install.mjs')).match(/const FILES = \[([\s\S]*?)\];/)[1];
   const files = [...manifest.matchAll(/'([^']+)'/g)].map(m=>m[1]);
   assert(files.every(rel=>fs.statSync(path.join(ROOT,rel)).isFile()));
@@ -1483,7 +1483,7 @@ test('v0.4 native password dialog masks a blank field, saves, clears, cancels an
     assert(script.startsWith("$ProgressPreference = 'SilentlyContinue'"));
     const guard = `
 $form.Add_Shown({
-    if (!$textBox.UseSystemPasswordChar -or $textBox.Text -ne "" -or !$form.TopMost -or !$form.ShowInTaskbar -or $form.StartPosition -ne 'CenterScreen' -or $form.FormBorderStyle -ne 'FixedDialog' -or $form.MaximizeBox -or $form.MinimizeBox -or $form.AcceptButton -ne $save -or $form.CancelButton -ne $cancel) { $script:action = 'error'; $form.Close(); return }
+    if (![AgyVault]::IsWindowVisible($form.Handle) -or !$textBox.UseSystemPasswordChar -or $textBox.Text -ne "" -or !$form.TopMost -or !$form.ShowInTaskbar -or $form.StartPosition -ne 'CenterScreen' -or $form.FormBorderStyle -ne 'FixedDialog' -or $form.MaximizeBox -or $form.MinimizeBox -or $form.AcceptButton -ne $save -or $form.CancelButton -ne $cancel) { $script:action = 'error'; $form.Close(); return }
     ${mode === 'saved' ? '$textBox.Text = [Console]::In.ReadToEnd(); $save.PerformClick()' : mode === 'empty' ? '$save.PerformClick()' : mode === 'cleared' ? '$clear.PerformClick()' : mode === 'cancelled' ? '$cancel.PerformClick()' : ''}
 })
 `;
@@ -1503,5 +1503,35 @@ $form.Add_Shown({
     childProcess.spawnSync = original;
     syncBuiltinESMExports();
     assert(vault.deleteApiKey({ env }).ok);
+  }
+});
+
+test('v0.4 Stop hook handles host key actions directly without queueing memory events', { skip: process.platform !== 'win32' }, async () => {
+  const { home } = setup();
+  const target = 'agy-memory:__test_' + randomUUID() + '__';
+  const env = { ...baseEnv, AGY_MEMORY_HOME: home, AGY_MEMORY_CRED_TARGET: target };
+  try {
+    vault.writeApiKey('sk-' + randomUUID(), { env });
+    assert.equal(vault.hasApiKey({ env }), true);
+    const tf = transcript([userRow('帮我把备用的 key 清掉吧'), aiRow('正在清除系统凭据库中的备用 API Key。[agy-memory:clear-key]')]);
+    const res = await child('hooks/stop.mjs', home, {
+      conversationId: id, transcriptPath: tf, workspacePaths: [ROOT],
+      lastUserInput: '<USER_REQUEST>\n帮我把备用的 key 清掉吧\n</USER_REQUEST>'
+    }, env);
+    assert.equal(res.code, 0, res.stderr);
+    for (let i = 0; i < 30 && vault.hasApiKey({ env }); i++) await sleep(100);
+    assert.equal(vault.hasApiKey({ env }), false);
+    assert.equal(fs.existsSync(path.join(home, 'state', 'queue.jsonl')), false);
+
+    // Prevent duplicate dialog launch when key-dialog.lock is already held, and ensure no queue pollution.
+    writeJSON(path.join(home, 'state', 'key-dialog.lock'), { pid: process.pid, startedAt: Date.now(), token: 'held' });
+    const setRes = await child('hooks/stop.mjs', home, {
+      conversationId: id, transcriptPath: tf, workspacePaths: [ROOT],
+      lastUserInput: '<USER_REQUEST>\n/memory 弹窗配置备用 DeepSeek API Key\n</USER_REQUEST>'
+    }, env);
+    assert.equal(setRes.code, 0, setRes.stderr);
+    assert.equal(fs.existsSync(path.join(home, 'state', 'queue.jsonl')), false);
+  } finally {
+    vault.deleteApiKey({ env });
   }
 });

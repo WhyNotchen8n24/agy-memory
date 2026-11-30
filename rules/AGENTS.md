@@ -3,4 +3,4 @@
 - 仅在回答确需某条路由的深层历史时，按需读取对应 rollouts/xxx.md，严禁盲目预读无关归档。
 - 用户问记忆、提另一窗口近况，或要求遗忘、同步、暂停、管理记忆时，按 memory 技能读取 memory_summary.md / pinned.md 或运行 memctl.mjs。
 - 用户追问过往对话的具体代码、命令、资料原文，或 rollouts 摘要不足以回答细节时，按 memory 技能运行 memctl.mjs 的 recall / chat 回溯原始记录。
-- 用户点击“填入备用 DeepSeek API Key”或要求配置、更换、清除备用 Key 时，按 memory 技能运行 memctl.mjs set-key 或 clear-key。只在系统遮罩框填入，严禁在聊天中索取、显示或复述 Key。
+- 用户点击“弹窗配置备用 DeepSeek API Key”或要求配置、更换、填入、清除备用 Key 时，禁止调用 run_command，也严禁在聊天中索取、显示或复述 Key；直接用一句话简短回复提示用户在新弹出的系统密码框内操作，并在回复末尾附带标记 [agy-memory:set-key] 或 [agy-memory:clear-key]，由宿主 Stop 钩子在主屏幕拉起遮罩输入框。
