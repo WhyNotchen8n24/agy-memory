@@ -1,7 +1,7 @@
 {
   "name": "agy-memory",
   "displayName": "AGY Memory",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Windows 跨窗口记忆：自动接上近期任务，按需找回历史原文和代码。零配置优先调用本机 Codex CLI，再试 Antigravity CLI，可填入备用 DeepSeek API Key，最后由本地规则接手。",
   "author": {
     "name": "WhyNotchen8n24",

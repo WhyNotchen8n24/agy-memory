@@ -60,6 +60,7 @@ export async function runWorker({ home = memHome(), force = false } = {}) {
   const token = acquireLock(lock);
   if (!token) return false;
   const started = Date.now(), deadline = started + 12 * 60_000;
+  const inspected = new Map();
   function runBackend(kind, input, transcript) {
     const remainSec = Math.max(5, (deadline - Date.now()) / 1000);
     return backend(kind, input, home, { ...cfg, codexTimeoutSec: Math.min(cfg.codexTimeoutSec, remainSec),
@@ -84,7 +85,14 @@ export async function runWorker({ home = memHome(), force = false } = {}) {
         let tfSize = -1;
         try { tfSize = fs.statSync(tfPath).size; } catch {}
         if (!conv.explicitPending && (tfSize < 0 || (conv.processedSize !== undefined && tfSize === conv.processedSize))) continue;
+        const due = conv.lastStopTs + cfg.idleMinutes * 60_000, cached = inspected.get(id);
+        if (!conv.explicitPending && !force && Date.now() < due && cached?.path === tfPath && cached.size === tfSize
+          && !cached.incognito && cached.userCount > 0 && cached.userCount < cfg.turnsBeforeExtract) {
+          remaining = true; nextDue = Math.min(nextDue, due); continue;
+        }
         const transcript = readTranscript(tfPath, conv.processedStepIdx, cfg.incognitoMarker);
+        inspected.set(id, { path: tfPath, size: tfSize, incognito: transcript.incognito,
+          lastStepIdx: transcript.lastStepIdx, userCount: transcript.users.length });
         if (transcript.incognito) { conv.incognito = true; syncCatalog(home, { [id]: catalogEntry(conv) }); }
         if (conv.incognito) { conv.explicitPending = false; conv.processedStepIdx = transcript.lastStepIdx; conv.processedSize = tfSize; continue; }
         if (conv.explicitPending) {
@@ -97,7 +105,6 @@ export async function runWorker({ home = memHome(), force = false } = {}) {
         if (transcript.lastStepIdx <= conv.processedStepIdx || !transcript.users.length) {
           conv.processedStepIdx = transcript.lastStepIdx; conv.processedSize = tfSize; continue;
         }
-        const due = conv.lastStopTs + cfg.idleMinutes * 60_000;
         if (!force && Date.now() < due && transcript.users.length < cfg.turnsBeforeExtract) {
           remaining = true; nextDue = Math.min(nextDue, due); continue;
         }

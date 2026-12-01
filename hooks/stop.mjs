@@ -19,11 +19,21 @@ function detectKeyAction(input, transcriptPath) {
   let fd;
   try {
     fd = fs.openSync(transcriptPath, 'r');
-    const size = fs.fstatSync(fd).size, len = Math.min(size, 8192), buf = Buffer.alloc(len);
+    const size = fs.fstatSync(fd).size, len = Math.min(size, 16384), buf = Buffer.alloc(len);
     fs.readSync(fd, buf, 0, len, size - len);
-    const tail = buf.toString('utf8');
-    if (tail.includes('[agy-memory:set-key]')) return 'set-key';
-    if (tail.includes('[agy-memory:clear-key]')) return 'clear-key';
+    let current = false, action = '';
+    for (const line of buf.toString('utf8').split(/\r?\n/)) {
+      let row;
+      try { row = JSON.parse(line); } catch { continue; }
+      if (row?.type === 'USER_INPUT') { current = true; action = ''; }
+      if (!current || row?.type !== 'PLANNER_RESPONSE') continue;
+      const content = row.content ?? row.text;
+      const text = typeof content === 'string' ? content : Array.isArray(content)
+        ? content.filter(part => part?.type === 'text' && typeof part.text === 'string').map(part => part.text).join('\n') : '';
+      if (text.includes('[agy-memory:set-key]')) action = 'set-key';
+      if (text.includes('[agy-memory:clear-key]')) action = 'clear-key';
+    }
+    return action;
   } catch {} finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
   return '';
 }

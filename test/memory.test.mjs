@@ -9,6 +9,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { setTimeout as sleep } from 'node:timers/promises';
+import timers from 'node:timers/promises';
 import { ROOT, init, memHome, workspace, encodePath, decodePath, excluded } from '../lib/paths.mjs';
 import { read, readJSON, atomicWrite, writeJSON, mkdir, unlink, acquireLock, releaseLock, alive, log } from '../lib/io.mjs';
 import { redact, minimize, isSensitive, safeText } from '../lib/redact.mjs';
@@ -99,6 +100,7 @@ test('redact covers every required secret, identifier, URL credential and identi
   }
   assert.equal(minimize(String.raw`项目 D:\dev\project 与 /srv/project`), '项目 <PATH> 与 <PATH>');
 });
+
 test('sensitive categories block whole items, normal development remains usable', () => {
   for (const text of ['我有糖尿病每天服药', '政治立场支持某党', '住在幸福小区2栋301室', '同事电话13800138000', '月薪两万元', '信仰佛教', '同性恋', '民族回族', '有犯罪记录',
     'diagnosed with cancer', 'religious christian', 'political republican', 'sexual orientation gay', 'ethnic group', 'criminal record', 'home address 12 Main Street', 'salary 5000', 'bank account', 'colleague phone']) {
@@ -293,7 +295,7 @@ test('worker waits only until idle due, processes without another hook, then exi
   assert(!fs.existsSync(path.join(home, 'state', 'pending')));
 });
 test('six new user turns trigger immediate extraction before idle time', async () => {
-  const { home } = setup({ idleMinutes: 999 }); hold(home);
+  const { home } = setup({ idleMinutes: 999, turnsBeforeExtract: 6 }); hold(home);
   const file = transcript(Array.from({ length: 6 }, (_, i) => ({ type: 'USER_INPUT', content: `请检查第${i}个模块` })));
   await queue(home, file); unlink(path.join(home, 'state', 'worker.lock'));
   const start = Date.now(); await runWorker({ home });
@@ -825,7 +827,7 @@ test('installer copies all v0.2 files to isolated directories and manifest uses 
   for (const dir of ['lib', 'hooks', 'worker', 'scripts', 'schemas', 'rules', 'skills']) {
     for (const source of walk(path.join(ROOT, dir))) assert.equal(read(path.join(target, path.relative(ROOT, source))), read(source));
   }
-  assert.equal(readJSON(path.join(target, 'plugin.json')).version, '0.4.0');
+  assert.equal(readJSON(path.join(target, 'plugin.json')).version, '0.4.1');
   // https://antigravity.google/schemas/v1/plugin.json (checked 2026-11-29).
   const allowed = ['$schema','name','displayName','display_name','description','version','disabled','logo','suggestedPrompts','suggested_prompts','skills','author','homepage','repository','license','keywords','extensions','source','sourcePath','source_path'];
   assert(Object.keys(readJSON(path.join(target, 'plugin.json'))).every(key => allowed.includes(key)));
@@ -1276,8 +1278,8 @@ test('v0.4 upgrades old configs, strips secrets and honors explicitly selected v
   ]) {
     writeJSON(file, { ...original, idleMinutes: 17, apiKey: key, deepseekApiKey: key, openaiApiKey: key, secret: key, token: key });
     const cfg = init(home);
-  assert.equal(cfg.backend, expected); assert.equal(cfg.configVersion, 2); assert.equal(cfg.idleMinutes, 17);
-    assert.equal(cfg.deepseekTimeoutSec, 60); assert.equal(cfg.agyModel, '');
+  assert.equal(cfg.backend, expected); assert.equal(cfg.configVersion, 3); assert.equal(cfg.idleMinutes, 17);
+    assert.equal(cfg.deepseekTimeoutSec, 45); assert.equal(cfg.agyModel, '');
     assert(!read(file).includes(key)); assert.deepEqual(readJSON(file), cfg);
   }
 });
@@ -1305,7 +1307,7 @@ test('v0.4 agy executable discovery ignores extensionless shims and keeps quoted
   atomicWrite(path.join(bin, 'agy.exe'), ''); assert.equal(findAgy(cfg, env), path.join(bin, 'agy.exe'));
   const input = { transcript: 'SHOULD_DROP' + 'x'.repeat(35_000) + 'TAIL_MARK' };
   const args = agyArgs(home, cfg, 'extract', input);
-  for (const arg of ['--disable-slash-commands','--output-format=json','--json-schema=' + path.join(home,'state','schema-extract.json'),'--effort=low','--print-timeout=90s']) assert(args.includes(arg));
+  for (const arg of ['--disable-slash-commands','--output-format=json','--json-schema=' + path.join(home,'state','schema-extract.json'),'--effort=low','--print-timeout=60s']) assert(args.includes(arg));
   assert(!args.includes('--sandbox')); assert(!args.some(a => a.startsWith('--model')));
   assert(args.at(-1).startsWith('-p=[agy-memory-internal] #nomem\n'));
   assert(args.at(-1).includes('TAIL_MARK')); assert(!args.at(-1).includes('SHOULD_DROP')); assert(args.join(' ').length < 28_000);
@@ -1352,7 +1354,7 @@ test('v0.4 auto cascades in the same call, skips unavailable or cooling engines 
     runs++; assert.equal(exe, process.execPath); assert.equal(opts.env.ANTIGRAVITY_SUBAGENT, '1');
     assert.equal(opts.cwd, path.join(home, 'state', 'codex-cwd')); assert.deepEqual(fs.readdirSync(opts.cwd), []);
     assert.deepEqual(opts.stdio, ['ignore','pipe','pipe']); assert.equal(opts.killSignal, 'SIGKILL');
-    assert.equal(opts.timeout, 95000); assert(opts.windowsHide);
+    assert(opts.timeout > 64000 && opts.timeout <= 65000); assert(opts.windowsHide);
     assert.deepEqual(readJSON(args.find(a=>a.startsWith('--json-schema=')).slice(14)), readJSON(path.join(ROOT,'schemas','extract.schema.json')));
     return { status: 0, stdout: 'progress\n' + JSON.stringify({ conversation_id: session.id, status: 'SUCCESS', response: JSON.stringify(extracted) }) + '\nfinished' };
   } };
@@ -1471,7 +1473,7 @@ test('v0.4 agy late transcripts retain the private flag and key changes win over
   assert.equal(backendState(home).providers.deepseek.nextRetryAt,0);
 });
 test('v0.4 native password dialog masks a blank field, saves, clears, cancels and times out', { skip: process.platform !== 'win32' }, () => {
-  const env = { ...baseEnv, AGY_MEMORY_CRED_TARGET: 'agy-memory:__test_' + randomUUID() + '__' };
+  const env = { ...baseEnv, AGY_MEMORY_CRED_TARGET: 'agy-memory:__test_' + randomUUID() + '__', AGY_MEMORY_DIALOG_FEEDBACK_MS: '0' };
   const secret = randomUUID(), original = childProcess.spawnSync;
   let mode = 'saved';
   childProcess.spawnSync = function(executable, args, options) {
@@ -1481,22 +1483,33 @@ test('v0.4 native password dialog masks a blank field, saves, clears, cancels an
     assert.equal(options.timeout, mode === 'timeout' ? 11000 : 130000);
     let script = Buffer.from(args[3], 'base64').toString('utf16le');
     assert(script.startsWith("$ProgressPreference = 'SilentlyContinue'"));
+    const ui = script.slice(script.indexOf('Add-Type -AssemblyName System.Windows.Forms'));
+    assert(!ui.includes('Get-Key $true'));
+    assert(ui.includes('$textBox.Add_KeyDown') && ui.includes('$textBox.SelectedText') && ui.includes('$_.SuppressKeyPress = $true'));
+    const initialStatus = mode === 'saved' || mode === 'timeout'
+      ? '当前状态：暂未配置备用 Key' : '当前状态：已配置备用 Key（密钥内容已隐藏）';
+    const emptyCheck = '$save.PerformClick(); if (!$form.Visible -or $hintLabel.ForeColor -ne [Drawing.Color]::Red -or !$hintLabel.Text.Contains("未检测到有效内容")) { $script:action = "error"; $form.Close(); return }; ';
+    const click = mode === 'saved' ? '$textBox.Text = [Console]::In.ReadToEnd(); $save.PerformClick()'
+      : mode === 'empty-save' ? emptyCheck + '$textBox.Text = [Console]::In.ReadToEnd(); $save.PerformClick()'
+      : mode === 'empty' ? emptyCheck + '$cancel.PerformClick()'
+      : mode === 'cleared' ? '$clear.PerformClick()' : mode === 'cancelled' ? '$cancel.PerformClick()' : '';
     const guard = `
 $form.Add_Shown({
+    if ($statusLabel.Text -ne '${initialStatus}') { $script:action = 'error'; $form.Close(); return }
     if (![AgyVault]::IsWindowVisible($form.Handle) -or !$textBox.UseSystemPasswordChar -or $textBox.Text -ne "" -or !$form.TopMost -or !$form.ShowInTaskbar -or $form.StartPosition -ne 'CenterScreen' -or $form.FormBorderStyle -ne 'FixedDialog' -or $form.MaximizeBox -or $form.MinimizeBox -or $form.AcceptButton -ne $save -or $form.CancelButton -ne $cancel) { $script:action = 'error'; $form.Close(); return }
-    ${mode === 'saved' ? '$textBox.Text = [Console]::In.ReadToEnd(); $save.PerformClick()' : mode === 'empty' ? '$save.PerformClick()' : mode === 'cleared' ? '$clear.PerformClick()' : mode === 'cancelled' ? '$cancel.PerformClick()' : ''}
+    ${click}
 })
 `;
     script = script.replace('    $timer.Start()', guard + '    $timer.Start()');
-    return original(executable, [...args.slice(0, 3), Buffer.from(script, 'utf16le').toString('base64')], { ...options, input: mode === 'saved' ? secret : '' });
+    return original(executable, [...args.slice(0, 3), Buffer.from(script, 'utf16le').toString('base64')], { ...options, input: mode === 'saved' || mode === 'empty-save' ? secret : '' });
   };
   syncBuiltinESMExports();
   try {
-    for (mode of ['saved', 'empty', 'cancelled', 'cleared', 'timeout']) {
+    for (mode of ['saved', 'empty', 'empty-save', 'cancelled', 'cleared', 'timeout']) {
       const result = vault.promptAndSaveApiKey({ env, timeoutSec: mode === 'timeout' ? 1 : 120 });
-      assert.equal(result.action, mode);
-      assert.equal(result.ok, mode === 'saved' || mode === 'cleared');
-      if (mode === 'saved' || mode === 'empty' || mode === 'cancelled') assert(vault.readApiKey({ env }) === secret);
+      assert.equal(result.action, mode === 'empty' ? 'cancelled' : mode === 'empty-save' ? 'saved' : mode);
+      assert.equal(result.ok, mode === 'saved' || mode === 'empty-save' || mode === 'cleared');
+      if (mode === 'saved' || mode === 'empty' || mode === 'empty-save' || mode === 'cancelled') assert(vault.readApiKey({ env }) === secret);
       else assert.equal(vault.hasApiKey({ env }), false);
     }
   } finally {
@@ -1534,4 +1547,177 @@ test('v0.4 Stop hook handles host key actions directly without queueing memory e
   } finally {
     vault.deleteApiKey({ env });
   }
+});
+
+test('v0.4.1 upgrades untouched v2 defaults and preserves customized or explicit v3 values', () => {
+  const { home } = setup(), file = path.join(home, 'config.json');
+  const old = { configVersion:2, backend:'codex', injectBudgetChars:6500, summaryMaxChars:8000, globalMaxChars:4000, workspaceMaxChars:3000,
+    idleMinutes:3, turnsBeforeExtract:6, consolidateMinIntervalMin:3, codexTimeoutSec:180, agyTimeoutSec:90, deepseekTimeoutSec:60 };
+  const expected = { injectBudgetChars:3200, summaryMaxChars:4500, globalMaxChars:2400, workspaceMaxChars:1800,
+    idleMinutes:6, turnsBeforeExtract:10, consolidateMinIntervalMin:10, codexTimeoutSec:75, agyTimeoutSec:60, deepseekTimeoutSec:45 };
+  writeJSON(file,old);
+  const cfg = init(home);
+  assert.equal(cfg.configVersion,3); assert.equal(cfg.backend,'codex');
+  for (const [key,value] of Object.entries(expected)) assert.equal(cfg[key],value,key);
+  const custom = Object.fromEntries(Object.keys(expected).map(key=>[key,17]));
+  writeJSON(file,{...old,...custom});
+  for (const key of Object.keys(custom)) assert.equal(init(home)[key],17,key);
+  writeJSON(file,{...old,injectBudgetChars:6000});
+  assert.equal(init(home).injectBudgetChars,3200);
+  writeJSON(file,{...old,configVersion:3});
+  for (const key of Object.keys(expected)) assert.equal(init(home)[key],old[key],key);
+});
+
+test('v0.4.1 compose limits other projects, global dates, older history and uncertain habits', () => {
+  const parts = sections(emptySummary);
+  parts['近期任务与项目路由'] = ['### here','#### 2026-11-01','- [进行中] CurrentOne','- [计划] CurrentTwo'];
+  for (const [key,days] of [['global',[9,8]],['a',[7,6,5]],['b',[4,3,2]],['c',[1]]]) {
+    parts['近期任务与项目路由'].push('### '+key);
+    for (const day of days) {
+      parts['近期任务与项目路由'].push('#### 2026-12-0'+day);
+      const count = key === 'global' ? 4 : 1;
+      for (let i=0;i<count;i++) parts['近期任务与项目路由'].push('- [已完成] '+key+day+'item'+i);
+    }
+  }
+  parts['较早历史索引'] = ['### here',...Array.from({length:4},(_,i)=>'- 2026-10-01 | CurrentHistory'+i),
+    '### other',...Array.from({length:7},(_,i)=>'- 2026-10-0'+(i+1)+' | OtherHistory'+i)];
+  parts['待验证'] = Array.from({length:8},(_,i)=>'- uncertain'+i);
+  const summary = '# 记忆总览\n'+Object.entries(parts).map(([h,lines])=>'## '+h+'\n'+lines.join('\n')).join('\n');
+  const output = compose({summary,slug:'here'}), view=sections(output);
+  assert(output.length<=3200); assert(output.includes('CurrentOne')&&output.includes('CurrentTwo'));
+  assert.equal(view['当前工作区近期路由'].filter(l=>l.includes('global')).length,3);
+  assert(!output.includes('global8')); assert(!output.includes('global9item2'));
+  const other=view['其他工作区近期动态'];
+  assert.equal(other.filter(l=>l.startsWith('- ')).length,5);
+  assert(!other.some(l=>/a5item|b2item/.test(l))); assert(other.some(l=>l.includes('a7item')));
+  const history=view['较早历史索引'];
+  assert.equal(history.filter(l=>l.includes('CurrentHistory')).length,4);
+  assert.equal(history.filter(l=>l.includes('OtherHistory')).length,3);
+  assert.deepEqual(view['待验证'],['- uncertain5','- uncertain6','- uncertain7']);
+});
+
+test('v0.4.1 outbound payloads preserve whole entries, trim escaped Unicode safely and deduplicate tools', () => {
+  const file=transcript([aiRow('工具调用',Array.from({length:20},()=>({name:'read_file',args:{}})))]);
+  assert.deepEqual(readTranscript(file).entries[0].tools,['read_file']);
+  const entries=Array.from({length:30},(_,i)=>({type:'USER_INPUT',content:i+'中文😀'.repeat(500),tools:[]}));
+  const output=outboundTranscript({entries});
+  assert(output.length<=16000); const selected=JSON.parse(output);
+  assert.deepEqual(selected,entries.slice(-selected.length)); assert(selected.length>0&&selected.length<entries.length);
+  for (const content of ['"\n\\😀'.repeat(20000), '中'.repeat(20000)+'\uD800']) {
+    const output=outboundTranscript({entries:[{type:'USER_INPUT',content,tools:[]}]});
+    assert(output.length<=16000);
+    const [latest]=JSON.parse(output); assert(latest.content.length>1000); assert(!/[\uD800-\uDBFF]$/u.test(latest.content));
+    const small=outboundTranscript({entries:[{type:'USER_INPUT',content,tools:[]}]},512);
+    assert(small.length<=512); assert.equal(JSON.parse(small).length,1);
+  }
+});
+
+test('v0.4.1 readTranscript streams giant lines with exact raw indexes and a small heap', () => {
+  const file=path.join(runDir,'v041-stream.jsonl'), prefix='{"type":"USER_INPUT","content":"';
+  atomicWrite(file,prefix+'x'.repeat(65535-Buffer.byteLength(prefix))+'中文"}\n{"type":"GENERIC","content":"');
+  const chunk='x'.repeat(1024*1024);
+  for (let i=0;i<100;i++) fs.appendFileSync(file,chunk);
+  fs.appendFileSync(file,'"}\n'+JSON.stringify(aiRow('完成'))+'\n\n');
+  const parsed=readTranscript(file);
+  assert.equal(parsed.lastStepIdx,3); assert(parsed.users[0].endsWith('中文')); assert(!JSON.stringify(parsed).includes('\uFFFD'));
+  assert.equal(readTranscript(file,0).users.length,0);
+  const script=path.join(runDir,'v041-small-heap.mjs');
+  atomicWrite(script,`const {readTranscript}=await import(${JSON.stringify(pathToFileURL(path.join(ROOT,'lib','transcript.mjs')).href)});const t=readTranscript(process.argv[2]);if(t.lastStepIdx!==3||t.entries.length!==2)throw Error('stream mismatch');console.log('bounded');`);
+  const result=spawnSync(process.execPath,['--max-old-space-size=32',script,file],{env:baseEnv,encoding:'utf8',windowsHide:true,timeout:10000});
+  assert.equal(result.status,0,result.stderr); assert.equal(result.stdout.trim(),'bounded');
+  for (const raw of ['', '\uFEFF', '\n','\r\n','bad','bad\n','bad\n\n','bad\r\nbad']) {
+    atomicWrite(file,raw);
+    const lines=raw.replace(/^\uFEFF/,'').split(/\r?\n/);
+    assert.equal(readTranscript(file).lastStepIdx,lines.at(-1)===''?lines.length-2:lines.length-1);
+  }
+});
+
+test('v0.4.1 idle worker reuses path and size inspection until the extraction deadline', async () => {
+  const {home}=setup({idleMinutes:.2}), file=transcript([userRow('检查缓存行为')]);
+  writeJSON(path.join(home,'state','convs.json'),{[id]:{transcriptPath:encodePath(file),slug:'',lastStopTs:Date.now(),processedStepIdx:-1,retryCount:0}});
+  const originalOpen=fs.openSync, originalSleep=timers.setTimeout, originalNow=Date.now;
+  let opens=0,ticks=0,now=Date.now();
+  fs.openSync=function(source,...args){if(source===file)opens++;return originalOpen.call(this,source,...args);};
+  Date.now=()=>now;
+  timers.setTimeout=async ms=>{ticks++;assert.equal(opens,1);now+=ms;};
+  syncBuiltinESMExports();
+  try { assert(await runWorker({home})); }
+  finally { fs.openSync=originalOpen; Date.now=originalNow; timers.setTimeout=originalSleep; syncBuiltinESMExports(); }
+  assert.equal(ticks,3); assert.equal(opens,3); // Initial inspect, extraction, post-extraction privacy scan.
+});
+
+test('v0.4.1 reserves thirty seconds after a hanging Codex in a fifty-second cascade', {skip:process.platform!=='win32'}, async () => {
+  const {home,cfg}=setup({backend:'auto',agyPath:process.execPath});
+  const script=path.join(runDir,'v041-hanging-codex.mjs'), shim=path.join(runDir,'v041-hanging-codex.cmd');
+  atomicWrite(script,'process.stdin.resume();setInterval(()=>{},1000);');
+  atomicWrite(shim,'@echo off\r\n"'+process.execPath+'" "'+script+'" %*\r\n');
+  cfg.codexPath=shim;
+  let retries=0;
+  const start=Date.now();
+  const result=await backend('extract',{},home,cfg,null,{deadline:start+50000,vault:{readApiKey:()=>''},
+    runAgy:(_exe,_args,opts)=>{retries++;assert(opts.timeout>=5000&&opts.timeout<=30000);return {status:0,stdout:JSON.stringify({status:'SUCCESS',structured_output:extracted})};}});
+  assert.equal(result.backend,'agy'); assert.equal(retries,1);
+  assert(Date.now()-start>=19000&&Date.now()-start<27000);
+});
+
+test('v0.4.1 real asynchronous agy kills its process tree on timeout and hands off to DeepSeek', {skip:process.platform!=='win32'}, async t => {
+  const {home,cfg,env}=recallSetup({backend:'auto',codexPath:path.join(runDir,'no-v041-codex.exe'),agyPath:process.execPath,agyTimeoutSec:5});
+  const privateId=randomUUID();
+  mkdir(path.join(env.AGY_MEMORY_BRAIN_DIRS,privateId));
+  const pidFile=path.join(runDir,'v041-processes.json'), script=path.join(runDir,'v041-process-tree.mjs');
+  atomicWrite(script,`import {spawn} from 'node:child_process';import fs from 'node:fs';console.log(JSON.stringify({conversation_id:${JSON.stringify(privateId)},status:'RUNNING'}));const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore',windowsHide:true});child.once('spawn',()=>fs.writeFileSync(${JSON.stringify(pidFile)},JSON.stringify([process.pid,child.pid])));setInterval(()=>{},1000);`);
+  const original=childProcess.spawn, priority=os.setPriority, priorities=[];
+  const base=await mockDeepSeek(t,(_req,_body,res)=>res.end(JSON.stringify({choices:[{message:{content:JSON.stringify(extracted)}}]})));
+  cfg.deepseekBaseUrl=base;
+  childProcess.spawn=function(exe,args,opts){return original(exe,args.some(a=>a.startsWith('-p='))?[script]:args,opts);};
+  os.setPriority=(pid,value)=>{priorities.push([pid,value]);return priority(pid,value);};
+  syncBuiltinESMExports();
+  try {
+    const result=await backend('extract',{},home,cfg,null,{env,vault:{readApiKey:()=>randomUUID()},deadline:Date.now()+50000});
+    assert.equal(result.backend,'deepseek'); assert.equal(backendState(home).providers.agy.lastError,'agy_timeout');
+    assert(readJSON(path.join(home,'state','catalog.json'))[privateId].incognito);
+    const pids=readJSON(pidFile);
+    assert.equal(pids.length,2); assert(pids.every(pid=>!alive(pid)));
+    assert(priorities.some(([pid,value])=>pid===pids[0]&&value===os.constants.priority.PRIORITY_BELOW_NORMAL));
+  } finally {
+    childProcess.spawn=original; os.setPriority=priority; syncBuiltinESMExports();
+    for(const pid of readJSON(pidFile,[])) if(alive(pid)) spawnSync('taskkill',['/T','/F','/PID',String(pid)],{windowsHide:true,stdio:'ignore',timeout:5000});
+  }
+});
+
+test('v0.4.1 Stop ignores old-round key markers and queues the current ordinary key discussion', async () => {
+  const {home}=setup(); hold(home);
+  writeJSON(path.join(home,'state','key-dialog.lock'),{pid:process.pid,startedAt:Date.now(),token:'test'});
+  const input='为什么 JSON 里的 key 顺序变了',file=transcript([userRow('配置 key'),aiRow('[agy-memory:set-key]'),userRow(input),aiRow('JSON 对象的属性顺序与序列化实现有关')]);
+  const result=await hook('stop',home,payload(file,input));
+  assert.deepEqual(JSON.parse(result.stdout),{decision:'allow'});
+  assert(read(path.join(home,'state','queue.jsonl')).includes(id));
+  const file2=transcript([userRow('old'),aiRow('[agy-memory:clear-key]'),userRow('最新 key 问题'),aiRow([{type:'text',text:'无操作标记'}])]);
+  assert.equal((await hook('stop',home,payload(file2,'最新 key 问题'))).code,0);
+  assert.equal(read(path.join(home,'state','queue.jsonl')).trim().split('\n').length,2);
+});
+
+test('v0.4.1 vault normalizes pasted keys and DeepSeek accepts a complete endpoint without pre-serializing empty credentials', {skip:process.platform!=='win32'}, async t => {
+  const env={...baseEnv,AGY_MEMORY_CRED_TARGET:'agy-memory:__test_'+randomUUID()+'__'};
+  const secret='sk-'+randomUUID(),{home,cfg}=setup();
+  try {
+    for(const raw of ['  "Bearer '+secret+'\r\n"  ',"'"+secret+"'",'\r\n'+secret,'bEaReR '+secret]) {
+      assert(vault.writeApiKey(raw,{env}).ok); assert(vault.readApiKey({env})===secret);
+    }
+    const base=await mockDeepSeek(t,(req,body,res)=>{
+      assert.equal(req.url,'/v1/chat/completions');
+      const prompt=body.messages[1].content, merging=prompt.includes('JSON 合并器');
+      if(merging) {
+        assert(prompt.includes('同一归档文件禁止拆出多条近期路由'));
+        assert(prompt.includes('会话短ID相同'));
+        assert(prompt.includes('待验证仅限尚未确认的跨项目个人沟通或工作习惯'));
+      }
+      res.end(JSON.stringify({choices:[{message:{content:JSON.stringify(merging?{summaryMarkdown:emptySummary}:extracted)}}]}));
+    });
+    cfg.deepseekBaseUrl='  '+base+'/v1/CHAT/COMPLETIONS///  ';
+    const emptyInput={toJSON(){throw Error('must not serialize without credentials');}};
+    assert.equal(await deepseekExec('extract',emptyInput,home,cfg,{vault:{readApiKey:()=>''}}),null);
+    assert.deepEqual(await deepseekExec('extract',{},home,cfg,{env}),extracted);
+    assert.deepEqual(await deepseekExec('consolidate',{},home,cfg,{env}),{summaryMarkdown:emptySummary});
+  } finally { assert(vault.deleteApiKey({env}).ok); }
 });
